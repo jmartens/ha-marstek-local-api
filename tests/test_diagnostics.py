@@ -6,6 +6,8 @@ from datetime import timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
 from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 from custom_components.marstek_local_api.coordinator import (
     MarstekDataUpdateCoordinator,
@@ -82,6 +84,7 @@ def _assert_redacted(diagnostics: dict[str, Any]) -> None:
         assert value not in serialized
 
 
+@pytest.mark.asyncio
 async def test_single_device_diagnostics_redacts_nested_network_data() -> None:
     """Redact identifiers from entry and nested device diagnostic payloads."""
     entry = _entry()
@@ -97,6 +100,7 @@ async def test_single_device_diagnostics_redacts_nested_network_data() -> None:
     ]
 
 
+@pytest.mark.asyncio
 async def test_multi_device_diagnostics_redacts_raw_payload_and_identifier_keys() -> None:
     """Redact identifiers from every device and the combined raw payload."""
     entry = _entry()
