@@ -63,9 +63,7 @@ class MarstekUDPClient:
         self.protocol: MarstekProtocol | None = None
         self._handlers: list = []
         self._connected = False
-        self._stale_message_counter = 0
         self._command_stats: dict[str, dict[str, Any]] = {}
-        self._msg_id_counter = 0  # Counter for integer message IDs
 
     async def connect(self) -> None:
         """Connect to the UDP socket."""
@@ -95,7 +93,7 @@ class MarstekUDPClient:
                 if sys.platform != "win32":
                     endpoint_kwargs["reuse_port"] = True
                 transport, protocol = await loop.create_datagram_endpoint(
-                    lambda: MarstekProtocol(),
+                    lambda: MarstekProtocol(self.port),
                     **endpoint_kwargs,
                 )
                 _shared_transports[self.port] = transport
@@ -181,35 +179,23 @@ class MarstekUDPClient:
         if handler in self._handlers:
             self._handlers.remove(handler)
 
-    async def _handle_message(self, data: bytes, addr: tuple) -> None:
-        """Handle incoming UDP message.
+    def _handle_message(self, message: dict[str, Any], addr: tuple) -> None:
+        """Dispatch one already-decoded message to this client's handlers."""
+        handlers_called = 0
+        for handler in tuple(self._handlers):
+            try:
+                result = handler(message, addr)
+                if asyncio.iscoroutine(result):
+                    if self.protocol is not None:
+                        self.protocol.track_handler_task(result)
+                    else:
+                        result.close()
+                        _LOGGER.error("Cannot run message handler after UDP disconnect")
+                handlers_called += 1
+            except Exception as err:
+                _LOGGER.error("Error in message handler: %s", err, exc_info=True)
 
-        This method is called by the shared protocol and needs to dispatch
-        the message to all clients sharing this port.
-        """
-        try:
-            message = json.loads(data.decode())
-            _LOGGER.debug(
-                "Received UDP message from %s:%s (size=%d bytes): %s",
-                addr[0], addr[1], len(data), message
-            )
-
-            # Call all registered handlers from THIS client
-            handlers_called = 0
-            for handler in self._handlers:
-                try:
-                    # Handler can be sync or async
-                    result = handler(message, addr)
-                    if asyncio.iscoroutine(result):
-                        await result
-                    handlers_called += 1
-                except Exception as err:
-                    _LOGGER.error("Error in message handler: %s", err, exc_info=True)
-
-            _LOGGER.debug("Called %d handler(s) for message from %s", handlers_called, addr[0])
-
-        except json.JSONDecodeError as err:
-            _LOGGER.error("Failed to decode JSON message from %s: %s (data: %s)", addr, err, data[:200])
+        _LOGGER.debug("Called %d handler(s) for message from %s", handlers_called, addr[0])
 
     async def send_command(
         self,
@@ -228,9 +214,12 @@ class MarstekUDPClient:
         effective_timeout = timeout if timeout is not None else COMMAND_TIMEOUT
         attempt_limit = max_attempts if max_attempts is not None else COMMAND_MAX_ATTEMPTS
 
-        # Generate unique integer message ID (required for Venus E firmware V139+)
-        self._msg_id_counter = (self._msg_id_counter + 1) % 1000000  # Wrap at 1 million
-        msg_id = self._msg_id_counter
+        if self.protocol is None:
+            raise MarstekAPIError("Not connected")
+
+        # The shared protocol allocates IDs so simultaneous clients cannot
+        # claim each other's replies when they share a UDP socket.
+        msg_id = self.protocol.allocate_message_id()
         payload = {
             "id": msg_id,
             "method": method,
@@ -244,44 +233,20 @@ class MarstekUDPClient:
         )
 
         # Shared response tracking for all attempts
-        response_event = asyncio.Event()
-        response_data: dict[str, Any] = {}
+        response_future: asyncio.Future[dict[str, Any]] = (
+            asyncio.get_running_loop().create_future()
+        )
         last_exception: Exception | None = None
 
         # Allow the event loop to process any pending datagrams before we start
         await asyncio.sleep(0)
 
-        def handler(message, addr):
-            """Handle command response."""
-            if message.get("id") == msg_id:
-                if self.host and addr[0] != self.host:
-                    _LOGGER.debug("Ignoring response from wrong host: %s (expected %s)", addr[0], self.host)
-                    return  # Wrong device
-                _LOGGER.debug("Matched response for %s from %s", method, addr)
-                response_data.clear()
-                response_data.update(message)
-                response_event.set()
-            else:
-                # Track stray messages so we know if queues are backing up
-                self._stale_message_counter += 1
-                if self._stale_message_counter <= 5 or self._stale_message_counter % 25 == 0:
-                    _LOGGER.debug(
-                        "Ignoring stale message while waiting for %s: got id=%s from %s (total stales=%d)",
-                        method,
-                        message.get("id"),
-                        addr[0],
-                        self._stale_message_counter,
-                    )
-
-        # Register temporary handler
-        self.register_handler(handler)
+        self.protocol.register_pending_command(self.host, msg_id, response_future)
 
         try:
             loop = asyncio.get_running_loop()
 
             for attempt in range(1, attempt_limit + 1):
-                response_event.clear()
-                response_data.clear()
                 attempt_started = loop.time()
 
                 try:
@@ -297,7 +262,10 @@ class MarstekUDPClient:
                     await asyncio.sleep(0)
                     await self._send_to_host(payload_str)
 
-                    await asyncio.wait_for(response_event.wait(), timeout=effective_timeout)
+                    response_data = await asyncio.wait_for(
+                        asyncio.shield(response_future),
+                        timeout=effective_timeout,
+                    )
 
                     if "error" in response_data:
                         error = response_data["error"]
@@ -318,7 +286,6 @@ class MarstekUDPClient:
                         )
 
                     latency = loop.time() - attempt_started
-                    self._stale_message_counter = 0
                     self._record_command_result(
                         method,
                         success=True,
@@ -390,7 +357,11 @@ class MarstekUDPClient:
                     await asyncio.sleep(delay)
 
         finally:
-            self.unregister_handler(handler)
+            self.protocol.unregister_pending_command(
+                self.host,
+                msg_id,
+                response_future,
+            )
 
         if last_exception:
             raise last_exception
@@ -818,34 +789,111 @@ class MarstekProtocol(asyncio.DatagramProtocol):
     """Protocol for handling UDP datagrams.
 
     This protocol is shared across all clients on the same port.
-    It dispatches incoming messages to all registered clients.
+    It routes command replies and dispatches persistent handlers.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, port: int | None = None) -> None:
         """Initialize the protocol."""
-        self.port = None  # Will be set when socket is bound
+        self.port = port
+        self._message_id_counter = 0
+        self._pending_commands: dict[
+            tuple[str | None, int], asyncio.Future[dict[str, Any]]
+        ] = {}
+        self._handler_tasks: set[asyncio.Task[Any]] = set()
+
+    def allocate_message_id(self) -> int:
+        """Allocate an integer message ID unique to this shared socket."""
+        self._message_id_counter = (self._message_id_counter + 1) % 1_000_000
+        if self._message_id_counter == 0:
+            self._message_id_counter = 1
+        return self._message_id_counter
+
+    def register_pending_command(
+        self,
+        host: str | None,
+        message_id: int,
+        response_future: asyncio.Future[dict[str, Any]],
+    ) -> None:
+        """Register a command response route before its datagram is sent."""
+        route = (host, message_id)
+        if route in self._pending_commands:
+            raise MarstekAPIError(
+                f"Pending command route already registered for host={host}, id={message_id}"
+            )
+        self._pending_commands[route] = response_future
+
+    def unregister_pending_command(
+        self,
+        host: str | None,
+        message_id: int,
+        response_future: asyncio.Future[dict[str, Any]],
+    ) -> None:
+        """Remove a route when its command completes or gives up."""
+        route = (host, message_id)
+        if self._pending_commands.get(route) is response_future:
+            del self._pending_commands[route]
+
+    def track_handler_task(self, coroutine: Any) -> None:
+        """Run an asynchronous persistent handler and log failures."""
+        task = asyncio.create_task(coroutine)
+        self._handler_tasks.add(task)
+        task.add_done_callback(self._handler_tasks.discard)
+
+        def log_failure(completed_task: asyncio.Task[Any]) -> None:
+            try:
+                completed_task.result()
+            except Exception as err:
+                _LOGGER.error("Error in message handler: %s", err, exc_info=True)
+
+        task.add_done_callback(log_failure)
+
+    def _route_pending_command(self, message: dict[str, Any], addr: tuple) -> bool:
+        """Route a response to its command using source host and message ID."""
+        message_id = message.get("id")
+        if not isinstance(message_id, int):
+            return False
+
+        response_future = self._pending_commands.get((addr[0], message_id))
+        if response_future is None:
+            # Broadcast commands preserve their historical first-response behavior.
+            response_future = self._pending_commands.get((None, message_id))
+        if response_future is None or response_future.done():
+            return False
+
+        response_future.set_result(message)
+        return True
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
-        """Handle received datagram.
-
-        Dispatch to all clients registered on this port.
-        """
-        # Get the local port from the transport
+        """Decode once, then route the parsed message to relevant consumers."""
         if self.port is None:
-            try:
-                sock = None
-                # Try to get port from connection (we'll set it properly below)
-                for port, protocol in _shared_protocols.items():
-                    if protocol is self:
-                        self.port = port
-                        break
-            except Exception:
-                pass
+            for port, protocol in _shared_protocols.items():
+                if protocol is self:
+                    self.port = port
+                    break
 
-        # Dispatch to all clients on this port
         if self.port and self.port in _clients_by_port:
-            for client in _clients_by_port[self.port]:
-                asyncio.create_task(client._handle_message(data, addr))
+            try:
+                message = json.loads(data.decode())
+            except (UnicodeDecodeError, json.JSONDecodeError) as err:
+                _LOGGER.error(
+                    "Failed to decode JSON message from %s: %s (data: %s)",
+                    addr,
+                    err,
+                    data[:200],
+                )
+                return
+
+            _LOGGER.debug(
+                "Received UDP message from %s:%s (size=%d bytes): %s",
+                addr[0],
+                addr[1],
+                len(data),
+                message,
+            )
+            if self._route_pending_command(message, addr):
+                _LOGGER.debug("Routed response id=%s from %s", message.get("id"), addr)
+            for client in tuple(_clients_by_port[self.port]):
+                client._handle_message(message, addr)
         else:
             _LOGGER.warning("Received message but no clients registered for port %s", self.port)
 
