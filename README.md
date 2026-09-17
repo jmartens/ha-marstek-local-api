@@ -270,6 +270,8 @@ automation:
 
 Note: the Marstek Local API is still relatively new and evolving. Behavior can vary between hardware revisions (v2/v3) and firmware versions (EMS and BMS). When reporting issues, always include diagnostic data (logs and the integration's diagnostic fields).
 
+Command diagnostics distinguish individual UDP attempts from logical commands. Retry attempts are counted separately, while the displayed command success rate treats a command that succeeds after retry as successful.
+
 Known issues:
 - Polling too often might cause connection to be lost to the CT002/3
 - Battery temperature may read 10× too high on older BMS versions.

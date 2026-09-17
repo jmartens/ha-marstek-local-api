@@ -313,6 +313,7 @@ class MarstekUDPClient:
                             error=error_msg,
                             error_code=error_code,
                         )
+                        self._record_command_outcome(method, success=False)
                         raise MarstekAPIError(
                             f"API error {error_code}: {error_msg}"
                         )
@@ -329,6 +330,7 @@ class MarstekUDPClient:
                         error_code=None,
                         response=response_data,
                     )
+                    self._record_command_outcome(method, success=True)
                     _LOGGER.debug(
                         "Command %s completed successfully in %.2fs (attempt %d)",
                         method,
@@ -392,6 +394,8 @@ class MarstekUDPClient:
         finally:
             self.unregister_handler(handler)
 
+        self._record_command_outcome(method, success=False)
+
         if last_exception:
             raise last_exception
 
@@ -440,23 +444,7 @@ class MarstekUDPClient:
         """Track command attempt statistics for diagnostics."""
         stats = self._command_stats.setdefault(
             method,
-            {
-                "total_attempts": 0,
-                "total_success": 0,
-                "total_timeouts": 0,
-                "total_failures": 0,
-                "last_success": None,
-                "last_attempt": None,
-                "last_latency": None,
-                "last_timeout": False,
-                "last_error": None,
-                "last_error_code": None,
-                "last_updated": None,
-                "last_success_at": None,
-                "last_success_payload": None,
-                "unsupported_error_count": 0,
-                "supported": None,  # None=unknown, True=supported, False=unsupported
-            },
+            self._new_command_stats(),
         )
 
         stats["total_attempts"] += 1
@@ -486,6 +474,45 @@ class MarstekUDPClient:
             if stats["unsupported_error_count"] >= 2:
                 stats["supported"] = False
 
+    def _record_command_outcome(self, method: str, success: bool) -> None:
+        """Track the outcome of one logical command, including all retries."""
+        stats = self._command_stats.setdefault(method, self._new_command_stats())
+
+        stats["total_commands"] += 1
+        if success:
+            stats["total_command_success"] += 1
+        else:
+            stats["total_command_failures"] += 1
+
+        stats["last_command_success"] = success
+        stats["last_command_updated"] = time.time()
+
+    @staticmethod
+    def _new_command_stats() -> dict[str, Any]:
+        """Return the default diagnostics structure for an API method."""
+        return {
+            "total_attempts": 0,
+            "total_success": 0,
+            "total_timeouts": 0,
+            "total_failures": 0,
+            "total_commands": 0,
+            "total_command_success": 0,
+            "total_command_failures": 0,
+            "last_success": None,
+            "last_attempt": None,
+            "last_latency": None,
+            "last_timeout": False,
+            "last_error": None,
+            "last_error_code": None,
+            "last_updated": None,
+            "last_success_at": None,
+            "last_success_payload": None,
+            "last_command_success": None,
+            "last_command_updated": None,
+            "unsupported_error_count": 0,
+            "supported": None,  # None=unknown, True=supported, False=unsupported
+        }
+
     def get_command_stats(self, method: str) -> dict[str, Any] | None:
         """Return snapshot of command statistics."""
         stats = self._command_stats.get(method)
@@ -501,23 +528,7 @@ class MarstekUDPClient:
                 all_stats[method] = dict(self._command_stats[method])
             else:
                 # Never attempted - return default structure
-                all_stats[method] = {
-                    "total_attempts": 0,
-                    "total_success": 0,
-                    "total_timeouts": 0,
-                    "total_failures": 0,
-                    "last_success": None,
-                    "last_attempt": None,
-                    "last_latency": None,
-                    "last_timeout": False,
-                    "last_error": None,
-                    "last_error_code": None,
-                    "last_updated": None,
-                    "last_success_at": None,
-                    "last_success_payload": None,
-                    "unsupported_error_count": 0,
-                    "supported": None,
-                }
+                all_stats[method] = self._new_command_stats()
         return all_stats
 
     async def broadcast(self, message: str) -> None:

@@ -404,10 +404,17 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
             return {}
 
         total_attempts = stats.get("total_attempts", 0)
-        total_success = stats.get("total_success", 0)
+        total_attempt_success = stats.get("total_success", 0)
         total_timeouts = stats.get("total_timeouts", 0)
-        success_rate = (
-            (total_success / total_attempts) * 100 if total_attempts else None
+        total_attempt_failures = stats.get("total_failures", 0)
+        total_commands = stats.get("total_commands", 0)
+        total_command_success = stats.get("total_command_success", 0)
+        total_command_failures = stats.get("total_command_failures", 0)
+        command_success_rate = (
+            (total_command_success / total_commands) * 100 if total_commands else None
+        )
+        attempt_success_rate = (
+            (total_attempt_success / total_attempts) * 100 if total_attempts else None
         )
 
         last_success = stats.get("last_success")
@@ -415,10 +422,22 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
             f"{prefix}_last_latency": stats.get("last_latency"),
             f"{prefix}_last_attempt": stats.get("last_attempt"),
             f"{prefix}_last_success": None if last_success is None else int(bool(last_success)),
+            f"{prefix}_last_command_success": stats.get("last_command_success"),
+            f"{prefix}_attempt_total": total_attempts,
+            f"{prefix}_attempt_success_total": total_attempt_success,
+            f"{prefix}_attempt_timeout_total": total_timeouts,
+            f"{prefix}_attempt_failure_total": total_attempt_failures,
+            f"{prefix}_attempt_success_rate": attempt_success_rate,
+            f"{prefix}_command_total": total_commands,
+            f"{prefix}_command_success_total": total_command_success,
+            f"{prefix}_command_failure_total": total_command_failures,
+            f"{prefix}_command_success_rate": command_success_rate,
+            # Retained for existing diagnostics consumers. These totals remain
+            # attempt-level; success_rate now represents logical commands.
             f"{prefix}_timeout_total": total_timeouts,
-            f"{prefix}_success_total": total_success,
+            f"{prefix}_success_total": total_attempt_success,
             f"{prefix}_request_total": total_attempts,
-            f"{prefix}_success_rate": success_rate,
+            f"{prefix}_success_rate": command_success_rate,
             f"{prefix}_last_error": stats.get("last_error"),
         }
         return diag
