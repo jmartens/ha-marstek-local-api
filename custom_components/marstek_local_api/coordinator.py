@@ -48,6 +48,7 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name="Marstek System",
             update_interval=timedelta(seconds=scan_interval),
         )
@@ -288,6 +289,7 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=f"Marstek {device_name}",
             update_interval=timedelta(seconds=scan_interval),
         )
