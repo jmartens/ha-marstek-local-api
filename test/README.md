@@ -1,30 +1,10 @@
-# Marstek Local API - Test Tools
+# Marstek Local API - Test Suite
 
 ## Overview
 
-The automated unit suite in `../tests/` validates integration components in isolation
-without a Marstek device or network connection. This directory retains the optional
-interactive diagnostic utility for validating a real device on a local network.
+This test suite validates the integration components in isolation without requiring a full Home Assistant installation.
 
-## Automated tests
-
-Install the deterministic latest-stable test environment and run the suite from the
-repository root:
-
-```bash
-python -m pip install --requirement requirements_test.txt
-python -m pytest
-python -m ruff check tests
-```
-
-The test configuration deliberately collects only `tests/`, so the interactive tool
-below is never executed in CI.
-
-CI tests the current stable Home Assistant release series and its immediate
-predecessor, then runs a non-blocking pre-release compatibility check on the
-scheduled workflow.
-
-## Interactive diagnostic utility
+## Test Scripts
 
 ### `test_tool.py`
 
@@ -199,3 +179,11 @@ python3 test/test_tool.py discover
 - Discovery timeout is 9 seconds (configurable in code)
 - API command timeout is 15 seconds per method
 - Network congestion may cause delays
+
+## Future Tests
+
+Planned additions:
+- Unit tests for value scaling logic
+- Mock device responses for CI/CD
+- Performance tests for concurrent device polling
+- Integration tests with Home Assistant test framework

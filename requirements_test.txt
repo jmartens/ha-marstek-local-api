@@ -1,3 +1,0 @@
-# Deterministic local test environment using the latest stable Home Assistant release.
--r requirements_test_base.txt
-homeassistant==2026.9.2
