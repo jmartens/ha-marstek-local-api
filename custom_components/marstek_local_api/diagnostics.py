@@ -10,7 +10,29 @@ from homeassistant.helpers.redact import async_redact_data
 from .const import DATA_COORDINATOR, DOMAIN
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
 
-TO_REDACT = ["wifi_name", "ssid"]
+TO_REDACT = [
+    "address",
+    "ble_address",
+    "ble_mac",
+    "device_ip",
+    "dns",
+    "dns_server",
+    "gateway",
+    "host",
+    "ip",
+    "ip_address",
+    "lan_ip",
+    "local_ip",
+    "mac",
+    "mac_address",
+    "network_name",
+    "ssid",
+    "subnet",
+    "subnet_mask",
+    "wifi_address",
+    "wifi_mac",
+    "wifi_name",
+]
 
 
 def _command_compatibility_summary(command_stats: dict[str, Any]) -> dict[str, Any]:
@@ -78,13 +100,14 @@ def _coordinator_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str
         "compatibility_summary": compatibility_summary,
     }
 
-    return async_redact_data(snapshot, TO_REDACT)
+    return snapshot
 
 
 def _multi_diagnostics(coordinator: MarstekMultiDeviceCoordinator) -> dict[str, Any]:
-    devices: dict[str, Any] = {}
-    for mac, device_coordinator in coordinator.device_coordinators.items():
-        devices[mac] = _coordinator_snapshot(device_coordinator)
+    devices = [
+        _coordinator_snapshot(device_coordinator)
+        for device_coordinator in coordinator.device_coordinators.values()
+    ]
 
     aggregates = coordinator.data.get("aggregates") if coordinator.data else None
 
@@ -107,22 +130,22 @@ async def async_get_config_entry_diagnostics(
     coordinator = data.get(DATA_COORDINATOR)
 
     if isinstance(coordinator, MarstekMultiDeviceCoordinator):
-        return {
+        diagnostics = {
             "entry": {
-                "title": entry.title,
                 "device_count": len(coordinator.device_coordinators),
             },
             "multi": _multi_diagnostics(coordinator),
         }
+        return async_redact_data(diagnostics, TO_REDACT)
 
     if isinstance(coordinator, MarstekDataUpdateCoordinator):
-        return {
+        diagnostics = {
             "entry": {
-                "title": entry.title,
                 "device": entry.data.get("device"),
                 "ble_mac": entry.data.get("ble_mac"),
             },
             "device": _coordinator_snapshot(coordinator),
         }
+        return async_redact_data(diagnostics, TO_REDACT)
 
     return {"error": "unknown_coordinator"}
