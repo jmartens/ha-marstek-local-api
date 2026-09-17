@@ -1,7 +1,6 @@
 """Config flow for Marstek Local API integration."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -17,7 +16,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from .api import MarstekAPIError, MarstekUDPClient
-from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import CONF_PORT, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +62,19 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemera
     finally:
         await api.disconnect()
 
+
+async def async_discover_devices(hass: HomeAssistant) -> list[dict]:
+    """Discover devices through the shared UDP transport."""
+    api = MarstekUDPClient(
+        hass, port=DEFAULT_PORT, remote_port=DEFAULT_PORT
+    )
+    try:
+        await api.connect()
+        return await api.discover_devices()
+    finally:
+        await api.disconnect()
+
+
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Marstek Local API."""
 
@@ -87,56 +99,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is None:
             # Perform discovery
-            # Temporarily disconnect existing integration clients to avoid port conflicts
-            paused_clients = []
-            for entry in self._async_current_entries():
-                if DOMAIN in self.hass.data and entry.entry_id in self.hass.data[DOMAIN]:
-                    coordinator = self.hass.data[DOMAIN][entry.entry_id].get(DATA_COORDINATOR)
-                    if coordinator:
-                        # Handle both single-device and multi-device coordinators
-                        if hasattr(coordinator, 'device_coordinators'):
-                            # Multi-device coordinator
-                            _LOGGER.debug("Pausing multi-device coordinator %s during discovery", entry.title)
-                            for device_coordinator in coordinator.device_coordinators.values():
-                                if device_coordinator.api:
-                                    await device_coordinator.api.disconnect()
-                                    paused_clients.append(device_coordinator.api)
-                        elif hasattr(coordinator, 'api') and coordinator.api:
-                            # Single-device coordinator
-                            _LOGGER.debug("Pausing API client for %s during discovery", entry.title)
-                            await coordinator.api.disconnect()
-                            paused_clients.append(coordinator.api)
-
-            # Wait a bit for disconnections to complete and sockets to close
-            import asyncio
-            await asyncio.sleep(1)
-
-            # Bind to same port as device (required by Marstek protocol)
-            api = MarstekUDPClient(self.hass, port=DEFAULT_PORT, remote_port=DEFAULT_PORT)
             try:
-                await api.connect()
-                self._discovered_devices = await api.discover_devices()
-                await api.disconnect()
-
+                self._discovered_devices = await async_discover_devices(self.hass)
                 _LOGGER.info("Discovered %d device(s): %s", len(self._discovered_devices), self._discovered_devices)
             except Exception as err:
                 _LOGGER.error("Discovery failed: %s", err, exc_info=True)
-                try:
-                    await api.disconnect()
-                except Exception:
-                    pass  # Ignore disconnect errors
                 return await self.async_step_manual()
-            finally:
-                # Wait a bit before resuming to ensure discovery socket is fully closed
-                await asyncio.sleep(1)
-
-                # Resume paused clients
-                for client in paused_clients:
-                    try:
-                        _LOGGER.debug("Resuming paused API client for host %s", client.host)
-                        await client.connect()
-                    except Exception as err:
-                        _LOGGER.warning("Failed to resume client for host %s: %s", client.host, err)
 
             if not self._discovered_devices:
                 # No devices found, offer manual entry
@@ -672,45 +640,12 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def _async_discover_devices(self) -> None:
         """Discover devices using the same strategy as the config flow."""
-        paused_clients: list[MarstekUDPClient] = []
         self._discovered_devices = []
 
-        if DOMAIN in self.hass.data:
-            for _entry_id, entry_data in self.hass.data[DOMAIN].items():
-                coordinator = entry_data.get(DATA_COORDINATOR)
-                if not coordinator:
-                    continue
-
-                if hasattr(coordinator, "device_coordinators"):
-                    for device_coordinator in coordinator.device_coordinators.values():
-                        if device_coordinator.api:
-                            await device_coordinator.api.disconnect()
-                            paused_clients.append(device_coordinator.api)
-                elif hasattr(coordinator, "api") and coordinator.api:
-                    await coordinator.api.disconnect()
-                    paused_clients.append(coordinator.api)
-
-        await asyncio.sleep(1)
-
-        api = MarstekUDPClient(self.hass, port=DEFAULT_PORT, remote_port=DEFAULT_PORT)
         try:
-            await api.connect()
-            self._discovered_devices = await api.discover_devices()
+            self._discovered_devices = await async_discover_devices(self.hass)
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.error("Discovery failed during options flow: %s", err, exc_info=True)
-        finally:
-            try:
-                await api.disconnect()
-            except Exception:  # pylint: disable=broad-except
-                pass
-
-        await asyncio.sleep(1)
-
-        for client in paused_clients:
-            try:
-                await client.connect()
-            except Exception as err:  # pylint: disable=broad-except
-                _LOGGER.warning("Failed to resume client during options flow: %s", err)
 
 
 class CannotConnect(HomeAssistantError):

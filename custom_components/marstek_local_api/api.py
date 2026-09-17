@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import random
-import socket
 import time
 from copy import deepcopy
 from typing import Any
+
+from homeassistant.components.network import async_get_adapters
 
 from .const import (
     ALL_API_METHODS,
@@ -41,6 +43,63 @@ _shared_transports = {}
 _shared_protocols = {}
 _transport_refcounts = {}
 _clients_by_port = {}  # Map port -> list of clients
+
+_VIRTUAL_INTERFACE_PREFIXES = (
+    "br-",
+    "docker",
+    "lo",
+    "ppp",
+    "tap",
+    "tun",
+    "utun",
+    "veth",
+    "virbr",
+    "wg",
+)
+
+
+def _get_broadcast_addresses(adapters: list[dict[str, Any]]) -> list[str]:
+    """Return usable IPv4 broadcast addresses from network adapters."""
+    broadcast_addrs: set[str] = set()
+
+    for adapter in adapters:
+        name = str(adapter.get("name", "")).lower()
+        if (
+            not adapter.get("enabled", True)
+            or not adapter.get("connected", True)
+            or name.startswith(_VIRTUAL_INTERFACE_PREFIXES)
+        ):
+            continue
+
+        for ipv4 in adapter.get("ipv4", []):
+            address = ipv4.get("address")
+            prefix = ipv4.get("network_prefix")
+            if not isinstance(address, str) or not isinstance(prefix, int):
+                _LOGGER.debug("Ignoring incomplete IPv4 adapter address: %s", ipv4)
+                continue
+
+            try:
+                ip_address = ipaddress.IPv4Address(address)
+                if (
+                    ip_address.is_loopback
+                    or ip_address.is_link_local
+                    or ip_address.is_multicast
+                    or ip_address.is_unspecified
+                    or prefix >= 31
+                ):
+                    continue
+                network = ipaddress.IPv4Network(
+                    f"{ip_address}/{prefix}", strict=False
+                )
+            except ValueError:
+                _LOGGER.warning(
+                    "Ignoring invalid IPv4 adapter address %s on %s", address, name
+                )
+                continue
+
+            broadcast_addrs.add(str(network.broadcast_address))
+
+    return sorted(broadcast_addrs) or ["255.255.255.255"]
 
 
 class MarstekUDPClient:
@@ -525,8 +584,7 @@ class MarstekUDPClient:
         if not self.transport:
             await self.connect()
 
-        # Get broadcast address
-        broadcast_addr = self._get_broadcast_address()
+        broadcast_addr = (await self._async_get_broadcast_addresses())[0]
 
         self.transport.sendto(
             message.encode(),
@@ -534,84 +592,18 @@ class MarstekUDPClient:
         )
         _LOGGER.debug("Broadcast message: %s", message)
 
-    def _get_broadcast_addresses(self) -> list[str]:
-        """Get all broadcast addresses for available networks.
-
-        Uses simple heuristic: broadcast on /24 of primary interface and global broadcast.
-        This works for most home networks and avoids VPN interfaces.
-        """
-        import struct
-        import subprocess
-
-        broadcast_addrs = set()
-
+    async def _async_get_broadcast_addresses(self) -> list[str]:
+        """Get IPv4 broadcasts without blocking Home Assistant's event loop."""
         try:
-            # Parse ifconfig to get all network interfaces and their IPs
-            result = subprocess.run(['ifconfig'], capture_output=True, text=True, timeout=2)
-            current_ip = None
-
-            for line in result.stdout.split('\n'):
-                # Parse inet lines
-                if '\tinet ' in line:
-                    parts = line.strip().split()
-                    if len(parts) >= 2 and parts[0] == 'inet':
-                        ip = parts[1]
-
-                        # Skip loopback
-                        if ip.startswith('127.'):
-                            continue
-
-                        # Parse netmask if present
-                        netmask = None
-                        if 'netmask' in parts:
-                            idx = parts.index('netmask')
-                            if idx + 1 < len(parts):
-                                mask_hex = parts[idx + 1]
-                                # Skip point-to-point /32 (VPN) interfaces
-                                if mask_hex == '0xffffffff':
-                                    continue
-
-                                # Convert hex netmask to dotted decimal
-                                try:
-                                    mask_int = int(mask_hex, 16)
-                                    netmask = socket.inet_ntoa(struct.pack('>I', mask_int))
-                                except (ValueError, OSError):
-                                    pass
-
-                        # Check for explicit broadcast address
-                        if 'broadcast' in parts:
-                            idx = parts.index('broadcast')
-                            if idx + 1 < len(parts):
-                                broadcast_addrs.add(parts[idx + 1])
-                        elif netmask:
-                            # Calculate broadcast address
-                            try:
-                                ip_int = struct.unpack('>I', socket.inet_aton(ip))[0]
-                                mask_int = struct.unpack('>I', socket.inet_aton(netmask))[0]
-                                broadcast_int = ip_int | (~mask_int & 0xffffffff)
-                                broadcast = socket.inet_ntoa(struct.pack('>I', broadcast_int))
-                                broadcast_addrs.add(broadcast)
-                            except (ValueError, OSError):
-                                pass
-                        else:
-                            # Assume /24 network
-                            parts_ip = ip.split(".")
-                            if len(parts_ip) == 4:
-                                broadcast_addrs.add(f"{parts_ip[0]}.{parts_ip[1]}.{parts_ip[2]}.255")
-
-        except (subprocess.TimeoutExpired, FileNotFoundError, Exception) as err:
-            _LOGGER.debug("Could not parse ifconfig: %s, using fallback", err)
-
-        # If we found nothing, use global broadcast as fallback
-        if not broadcast_addrs:
-            broadcast_addrs.add("255.255.255.255")
-
-        return list(broadcast_addrs)
-
-    def _get_broadcast_address(self) -> str:
-        """Get primary broadcast address (for backward compatibility)."""
-        addrs = self._get_broadcast_addresses()
-        return addrs[0] if addrs else "255.255.255.255"
+            return _get_broadcast_addresses(await async_get_adapters(self.hass))
+        except Exception as err:
+            _LOGGER.warning(
+                "Unable to enumerate network adapters for discovery; "
+                "using global broadcast: %s",
+                err,
+                exc_info=True,
+            )
+            return ["255.255.255.255"]
 
     async def discover_devices(self, timeout: int = DISCOVERY_TIMEOUT) -> list[dict]:
         """Discover Marstek devices on the network."""
@@ -665,7 +657,7 @@ class MarstekUDPClient:
 
         try:
             # Get all broadcast addresses
-            broadcast_addrs = self._get_broadcast_addresses()
+            broadcast_addrs = await self._async_get_broadcast_addresses()
             _LOGGER.debug("Broadcasting to networks: %s", broadcast_addrs)
 
             # Broadcast discovery message repeatedly on all networks
@@ -833,7 +825,6 @@ class MarstekProtocol(asyncio.DatagramProtocol):
         # Get the local port from the transport
         if self.port is None:
             try:
-                sock = None
                 # Try to get port from connection (we'll set it properly below)
                 for port, protocol in _shared_protocols.items():
                     if protocol is self:
@@ -844,7 +835,7 @@ class MarstekProtocol(asyncio.DatagramProtocol):
 
         # Dispatch to all clients on this port
         if self.port and self.port in _clients_by_port:
-            for client in _clients_by_port[self.port]:
+            for client in list(_clients_by_port[self.port]):
                 asyncio.create_task(client._handle_message(data, addr))
         else:
             _LOGGER.warning("Received message but no clients registered for port %s", self.port)
