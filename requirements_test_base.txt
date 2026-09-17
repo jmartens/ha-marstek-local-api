@@ -1,0 +1,5 @@
+# Shared, pinned tooling for local and CI test environments.
+pytest==8.3.5
+pytest-asyncio==0.25.3
+ruff==0.9.10
+
