@@ -24,6 +24,7 @@ from .const import (
     UPDATE_INTERVAL_SLOW,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
+    OPTION_BROADCAST_FALLBACK,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,7 +53,13 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=scan_interval),
         )
         # Allow enough time for a full round of command retries during each refresh.
-        self._timeout = COMMAND_TIMEOUT * COMMAND_MAX_ATTEMPTS + 5
+        fallback_attempts = int(
+            bool(
+                self._config_entry
+                and self._config_entry.options.get(OPTION_BROADCAST_FALLBACK, False)
+            )
+        )
+        self._timeout = COMMAND_TIMEOUT * (COMMAND_MAX_ATTEMPTS + fallback_attempts) + 10
 
     async def async_setup(self) -> None:
         """Set up individual device coordinators."""
@@ -65,6 +72,11 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
                 host=device_data["host"],
                 port=device_data["port"],
                 remote_port=device_data["port"],
+                broadcast_fallback=(
+                    self._config_entry.options.get(OPTION_BROADCAST_FALLBACK, False)
+                    if self._config_entry
+                    else False
+                ),
             )
 
             try:
@@ -292,7 +304,8 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=scan_interval),
         )
         # Default coordinator timeout (10s) is too short for staged polling + retries.
-        self._timeout = COMMAND_TIMEOUT * COMMAND_MAX_ATTEMPTS + 5
+        fallback_attempts = int(self.api.broadcast_fallback)
+        self._timeout = COMMAND_TIMEOUT * (COMMAND_MAX_ATTEMPTS + fallback_attempts) + 10
 
     def _update_device_version(self, device_info: dict) -> None:
         """Update device firmware/hardware version and reinitialize compatibility matrix if changed.

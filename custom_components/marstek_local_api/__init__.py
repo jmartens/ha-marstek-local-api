@@ -13,6 +13,7 @@ from .const import (
     DATA_COORDINATOR,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    OPTION_BROADCAST_FALLBACK,
 )
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
 from .services import async_setup_services, async_unload_services
@@ -60,6 +61,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             host=entry.data[CONF_HOST],
             port=entry.data[CONF_PORT],  # Bind to device port (with reuse_port)
             remote_port=entry.data[CONF_PORT],  # Send to device port
+            broadcast_fallback=entry.options.get(OPTION_BROADCAST_FALLBACK, False),
         )
 
         # Connect to device

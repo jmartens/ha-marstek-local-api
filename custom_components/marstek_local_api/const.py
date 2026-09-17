@@ -5,6 +5,7 @@ DOMAIN: Final = "marstek_local_api"
 
 # Configuration keys
 CONF_PORT: Final = "port"
+OPTION_BROADCAST_FALLBACK: Final = "broadcast_fallback"
 
 # Default values
 DEFAULT_PORT: Final = 30000
@@ -26,6 +27,7 @@ COMMAND_BACKOFF_BASE: Final = 1.5  # Base delay for command retry backoff
 COMMAND_BACKOFF_FACTOR: Final = 2.0  # Multiplier for successive backoff delays
 COMMAND_BACKOFF_MAX: Final = 12.0  # Upper bound on backoff delay
 COMMAND_BACKOFF_JITTER: Final = 0.4  # Additional random jitter for backoff
+COMMAND_BROADCAST_FALLBACK_COOLDOWN: Final = 300  # Seconds between fallback broadcasts
 UNAVAILABLE_THRESHOLD: Final = 120  # Seconds before marking device unavailable
 
 # API Methods
@@ -50,6 +52,15 @@ ALL_API_METHODS: Final = [
     METHOD_ES_MODE,
     METHOD_EM_STATUS,
 ]
+
+# Firmware known to require broadcasts only affects these read-only commands.
+# Write commands must remain unicast to prevent changing every device on the LAN.
+BROADCAST_FALLBACK_METHODS: Final = {
+    METHOD_GET_DEVICE,
+    METHOD_ES_STATUS,
+    METHOD_ES_MODE,
+    METHOD_PV_STATUS,
+}
 
 # JSON-RPC Error Codes (from API spec)
 ERROR_PARSE_ERROR: Final = -32700

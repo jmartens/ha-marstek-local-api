@@ -52,6 +52,13 @@
           "scan_interval": "Update Interval (seconds)"
         }
       },
+      "broadcast_fallback": {
+        "title": "Broadcast Command Fallback",
+        "description": "Use a broadcast retry for supported read-only commands after repeated unicast timeouts. The retry is limited to once every five minutes and mode changes always stay unicast.",
+        "data": {
+          "broadcast_fallback": "Enable broadcast fallback"
+        }
+      },
       "rename_device": {
         "title": "Rename Device",
         "description": "Update how the device appears in Home Assistant",

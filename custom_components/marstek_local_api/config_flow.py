@@ -17,7 +17,14 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from .api import MarstekAPIError, MarstekUDPClient
-from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import (
+    CONF_PORT,
+    DATA_COORDINATOR,
+    DEFAULT_PORT,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    OPTION_BROADCAST_FALLBACK,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -363,6 +370,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         """Entry-point for options flow; present available actions."""
         actions: dict[str, str] = {
             "scan_interval": "Adjust update interval",
+            "broadcast_fallback": "Configure broadcast command fallback",
         }
 
         if self._devices:
@@ -378,6 +386,8 @@ class OptionsFlow(config_entries.OptionsFlow):
             action = user_input["action"]
             if action == "scan_interval":
                 return await self.async_step_scan_interval()
+            if action == "broadcast_fallback":
+                return await self.async_step_broadcast_fallback()
             if action == "rename_device":
                 return await self.async_step_rename_device()
             if action == "remove_device":
@@ -394,12 +404,39 @@ class OptionsFlow(config_entries.OptionsFlow):
             ),
         )
 
+    async def async_step_broadcast_fallback(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Configure the rate-limited broadcast fallback."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title="",
+                data={**self.config_entry.options, **user_input},
+            )
+
+        return self.async_show_form(
+            step_id="broadcast_fallback",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        OPTION_BROADCAST_FALLBACK,
+                        default=self.config_entry.options.get(
+                            OPTION_BROADCAST_FALLBACK, False
+                        ),
+                    ): cv.boolean,
+                }
+            ),
+        )
+
     async def async_step_scan_interval(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Adjust polling interval."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(
+                title="",
+                data={**self.config_entry.options, **user_input},
+            )
 
         return self.async_show_form(
             step_id="scan_interval",

@@ -12,7 +12,9 @@ from typing import Any
 
 from .const import (
     ALL_API_METHODS,
+    BROADCAST_FALLBACK_METHODS,
     COMMAND_BACKOFF_BASE,
+    COMMAND_BROADCAST_FALLBACK_COOLDOWN,
     COMMAND_BACKOFF_FACTOR,
     COMMAND_BACKOFF_JITTER,
     COMMAND_BACKOFF_MAX,
@@ -46,7 +48,14 @@ _clients_by_port = {}  # Map port -> list of clients
 class MarstekUDPClient:
     """UDP client for Marstek Local API communication."""
 
-    def __init__(self, hass, host: str | None = None, port: int = DEFAULT_PORT, remote_port: int | None = None) -> None:
+    def __init__(
+        self,
+        hass,
+        host: str | None = None,
+        port: int = DEFAULT_PORT,
+        remote_port: int | None = None,
+        broadcast_fallback: bool = False,
+    ) -> None:
         """Initialize the UDP client.
 
         Args:
@@ -54,11 +63,14 @@ class MarstekUDPClient:
             host: Target host IP (None for broadcast)
             port: Local port to bind to (0 for ephemeral)
             remote_port: Remote port to send to (defaults to DEFAULT_PORT)
+            broadcast_fallback: Broadcast supported read-only commands after
+                repeated unicast timeouts
         """
         self.hass = hass
         self.host = host
         self.port = port
         self.remote_port = remote_port or DEFAULT_PORT
+        self.broadcast_fallback = broadcast_fallback
         self.transport: asyncio.DatagramTransport | None = None
         self.protocol: MarstekProtocol | None = None
         self._handlers: list = []
@@ -66,6 +78,7 @@ class MarstekUDPClient:
         self._stale_message_counter = 0
         self._command_stats: dict[str, dict[str, Any]] = {}
         self._msg_id_counter = 0  # Counter for integer message IDs
+        self._last_broadcast_fallback_at: float | None = None
 
     async def connect(self) -> None:
         """Connect to the UDP socket."""
@@ -389,6 +402,91 @@ class MarstekUDPClient:
                     )
                     await asyncio.sleep(delay)
 
+            if self._should_broadcast_fallback(method, attempt_limit, loop.time()):
+                response_event.clear()
+                response_data.clear()
+                fallback_attempt = attempt_limit + 1
+                attempt_started = loop.time()
+                self._last_broadcast_fallback_at = attempt_started
+
+                try:
+                    _LOGGER.warning(
+                        "Command %s timed out via unicast; trying rate-limited broadcast fallback",
+                        method,
+                    )
+                    await asyncio.sleep(0)
+                    await self.broadcast(payload_str)
+                    await asyncio.wait_for(response_event.wait(), timeout=effective_timeout)
+
+                    if "error" in response_data:
+                        error = response_data["error"]
+                        error_code = error.get("code")
+                        error_msg = error.get("message")
+                        self._record_command_result(
+                            method,
+                            success=False,
+                            attempt=fallback_attempt,
+                            latency=None,
+                            timeout=False,
+                            error=error_msg,
+                            error_code=error_code,
+                        )
+                        raise MarstekAPIError(
+                            f"API error {error_code}: {error_msg}"
+                        )
+
+                    latency = loop.time() - attempt_started
+                    self._stale_message_counter = 0
+                    self._record_command_result(
+                        method,
+                        success=True,
+                        attempt=fallback_attempt,
+                        latency=latency,
+                        timeout=False,
+                        error=None,
+                        error_code=None,
+                        response=response_data,
+                    )
+                    _LOGGER.info(
+                        "Command %s completed through broadcast fallback in %.2fs",
+                        method,
+                        latency,
+                    )
+                    return response_data.get("result")
+
+                except asyncio.TimeoutError:
+                    self._record_command_result(
+                        method,
+                        success=False,
+                        attempt=fallback_attempt,
+                        latency=None,
+                        timeout=True,
+                        error="timeout",
+                    )
+                    _LOGGER.warning(
+                        "Broadcast fallback for %s timed out after %ss",
+                        method,
+                        effective_timeout,
+                    )
+                except MarstekAPIError:
+                    raise
+                except Exception as err:
+                    self._record_command_result(
+                        method,
+                        success=False,
+                        attempt=fallback_attempt,
+                        latency=None,
+                        timeout=False,
+                        error=str(err),
+                    )
+                    _LOGGER.error(
+                        "Error sending broadcast fallback for %s: %s",
+                        method,
+                        err,
+                        exc_info=True,
+                    )
+                    last_exception = err
+
         finally:
             self.unregister_handler(handler)
 
@@ -401,6 +499,32 @@ class MarstekUDPClient:
             attempt_limit,
         )
         return None
+
+    def _should_broadcast_fallback(
+        self, method: str, attempt_limit: int, current_time: float
+    ) -> bool:
+        """Return whether a failed command may use the broadcast fallback."""
+        if (
+            not self.broadcast_fallback
+            or not self.host
+            or method not in BROADCAST_FALLBACK_METHODS
+            or attempt_limit < 2
+        ):
+            return False
+
+        if self._last_broadcast_fallback_at is None:
+            return True
+
+        elapsed = current_time - self._last_broadcast_fallback_at
+        if elapsed >= COMMAND_BROADCAST_FALLBACK_COOLDOWN:
+            return True
+
+        _LOGGER.debug(
+            "Skipping broadcast fallback for %s; %.0fs cooldown remaining",
+            method,
+            COMMAND_BROADCAST_FALLBACK_COOLDOWN - elapsed,
+        )
+        return False
 
     async def _send_to_host(self, message: str) -> None:
         """Send message to specific host or broadcast."""

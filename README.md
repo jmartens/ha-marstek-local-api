@@ -44,6 +44,7 @@ Or:
 After setup you can return to **Settings → Devices & Services → Marstek Local API → Configure** to:
 - Rename devices, adjust the polling interval, or add/remove batteries to the existing multi-device entry.
 - Trigger discovery again when new batteries join the network.
+- Enable **Broadcast Command Fallback** only when a device consistently times out over unicast but responds to broadcast. It retries supported read-only commands after all normal unicast retries fail, at most once every five minutes per battery. Responses must still match the configured device IP and request ID. Mode changes remain unicast-only.
 
 > **Important:** If you want all batteries to live under the same config entry (and keep the virtual **Marstek System** device), use the integration’s **Configure** button to add/remove batteries. The default Home Assistant “Add Device” button creates a brand-new config entry and a separate virtual system device.
 
@@ -279,6 +280,7 @@ Known issues:
 - Polling faster than 60s is not advised; devices have been reported to become unstable (e.g. losing CT003 connection).
  - Energy counters / capacity fields may be reported in Wh instead of kWh on certain firmware (values appear 1000× off).
  - `ES.GetStatus` can be unresponsive on some Venus E v3 firmwares (reported on v137 / v139).
+ - Some Venus E FW153 devices reportedly answer `Marstek.GetDevice`, `ES.GetStatus`, `ES.GetMode`, and `PV.GetStatus` only when the request is broadcast. The optional broadcast fallback supports those read-only calls after repeated unicast failures; it has not been verified against FW150.
  - CT connection state may be reported as "disconnected" / power values might not be updated even when a CT is connected (appears fixed in HW v2 firmware v154+).
 
 Most of these issues are resolved by updating the device to the latest firmware — Marstek staggers rollouts, so many systems still run older versions. The Local API is evolving quickly and should stabilise as updates are deployed.
