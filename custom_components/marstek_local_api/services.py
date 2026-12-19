@@ -105,12 +105,12 @@ def _resolve_device_context(
     if not device_entry:
         raise HomeAssistantError(f"Unknown device_id: {device_id}")
 
-    if not device_entry.config_entries:
+    if not device_entry.config_entry_id:
         raise HomeAssistantError(
             f"Device {device_id} is not associated with any Marstek config entry"
         )
 
-    for entry_id in device_entry.config_entries:
+    for entry_id in (device_entry.config_entry_id,):
         entry_payload = domain_data.get(entry_id)
         if not entry_payload:
             continue
@@ -211,13 +211,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             if not device_entry:
                 raise HomeAssistantError(f"Unknown device_id: {device_id}")
 
-            if not device_entry.config_entries:
+            if not device_entry.config_entry_id:
                 raise HomeAssistantError(
                     f"Device {device_id} is not associated with any Marstek config entry"
                 )
 
             refreshed = False
-            for candidate_entry_id in device_entry.config_entries:
+            for candidate_entry_id in (device_entry.config_entry_id,):
                 entry_payload = domain_data.get(candidate_entry_id)
                 if not entry_payload:
                     continue
