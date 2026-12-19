@@ -58,6 +58,7 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
 - **Multi-device entry**: created when you pick *All devices* or add more batteries through the options flow. The integration keeps one config entry containing all members and exposes a synthetic device called **“Marstek System”**.  
   - The “system” device aggregates fleet metrics (total capacity, total grid import/export, combined state, etc.).  
   - Every physical battery still appears as its own device with per-pack entities.
+  - Each battery polls independently using the configured base interval; the system values update when a battery reports. Polling tiers remain relative to each battery's base interval.
 
 <img width="1037" height="488" alt="afbeelding" src="https://github.com/user-attachments/assets/40bcb48a-02e6-4c85-85a4-73751265c6f8" />
 

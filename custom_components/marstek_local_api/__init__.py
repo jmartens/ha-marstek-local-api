@@ -42,11 +42,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             config_entry=entry,
         )
 
-        # Set up device coordinators
-        await coordinator.async_setup()
-
-        # Fetch initial data
-        await coordinator.async_config_entry_first_refresh()
+        try:
+            await coordinator.async_setup()
+            await coordinator.async_config_entry_first_refresh()
+        except BaseException:
+            await coordinator.async_close()
+            raise
 
     else:
         # Single device mode (legacy/backwards compatibility)
@@ -115,9 +116,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
 
         if isinstance(coordinator, MarstekMultiDeviceCoordinator):
-            # Disconnect all device APIs
-            for device_coordinator in coordinator.device_coordinators.values():
-                await device_coordinator.api.disconnect()
+            await coordinator.async_close()
         else:
             # Single device coordinator
             await coordinator.api.disconnect()
