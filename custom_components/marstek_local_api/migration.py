@@ -129,18 +129,23 @@ async def async_migrate(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     members = sorted(device.get("ble_mac") or device["wifi_mac"] for device in devices)
     system_id = None
     history_safe = True
+    identities = _system_ids(hass, entry)
+    if len(identities) > 1:
+        _LOGGER.error("Cannot migrate %s: multiple historical system identities", entry.entry_id)
+        return False
     if "devices" in entry.data:
-        identities = _system_ids(hass, entry)
-        if len(identities) > 1:
-            _LOGGER.error("Cannot migrate %s: multiple historical system identities", entry.entry_id)
-            return False
         system_id = next(iter(identities), "_".join(members))
         history_safe = system_id == "_".join(members)
-        if not history_safe:
-            _LOGGER.warning(
-                "Historical system identity for %s does not match configured batteries; "
-                "aggregate energy counters will remain unavailable", entry.entry_id,
-            )
+    elif identities:
+        # A legacy single-device entry did not create system sensors. Their
+        # presence is anomalous, so retain the ID without guessing its history.
+        system_id = next(iter(identities))
+        history_safe = False
+    if not history_safe:
+        _LOGGER.warning(
+            "Historical system identity for %s has ambiguous membership; "
+            "aggregate energy counters will remain unavailable", entry.entry_id,
+        )
 
     existing = {}
     for subentry in entry.subentries.values():

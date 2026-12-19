@@ -147,6 +147,13 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data[MIGRATION_KEY]["system_id"], "A_B")
         self.assertTrue(entry.data[MIGRATION_KEY]["history_safe"])
 
+    async def test_single_with_anomalous_aggregate_retains_identity_without_guessing(self):
+        entry = self.make_entry(device("A", "one"))
+        self.register(entry, "system_old", "old_system_total_grid_import")
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.data[MIGRATION_KEY]["system_id"], "old")
+        self.assertFalse(entry.data[MIGRATION_KEY]["history_safe"])
+
     async def test_interrupted_migration_resumes_without_duplicating_subentries(self):
         first, second = device("A", "one"), device("B", "two")
         entry = self.make_entry({"devices": [first, second]})
@@ -785,6 +792,12 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.hass.config_entries.async_setup(entry.entry_id))
             await self.hass.async_block_till_done()
             self.assertEqual(self.hass.states.get(registered_entity.entity_id).state, "55")
+            self.assertFalse(any(
+                identifier.startswith("system_")
+                for registered in dr.async_entries_for_config_entry(self.devices, entry.entry_id)
+                for domain, identifier in registered.identifiers
+                if domain == DOMAIN
+            ))
             form = await self.start_add(entry)
             with patch(
                 "custom_components.marstek_local_api.config_flow.validate_input",
