@@ -32,8 +32,50 @@
     },
     "abort": {
       "already_configured": "Device is already configured",
+      "cannot_identify": "The device did not provide a usable identity",
       "cannot_connect": "Failed to connect to discovered device",
       "unknown": "Unknown error occurred during discovery"
+    }
+  },
+  "config_subentries": {
+    "battery": {
+      "entry_type": "Battery",
+      "initiate_flow": {
+        "user": "Add battery",
+        "reconfigure": "Configure battery"
+      },
+      "abort": {
+        "entry_not_ready": "The system must be migrated before adding batteries.",
+        "configuration_changed": "The battery configuration changed while this form was open. Start again."
+      },
+      "error": {
+        "cannot_connect": "Could not connect to the battery",
+        "cannot_identify": "The battery did not report valid MAC addresses",
+        "identity_mismatch": "The device at this address is not the configured battery",
+        "device_already_configured": "This endpoint or battery is already configured",
+        "registry_owned_elsewhere": "This battery has retained registry records in another system. Restore it there instead.",
+        "registry_identity_mismatch": "The reported identity differs from retained registry identifiers; adding it would lose the existing association."
+      },
+      "step": {
+        "user": {
+          "title": "Add battery",
+          "description": "The battery is contacted and its identity checked before it is added. Aggregate lifetime energy totals become unavailable when membership changes.",
+          "data": {
+            "host": "IP address",
+            "port": "Port",
+            "scan_interval": "Update interval (seconds)"
+          }
+        },
+        "reconfigure": {
+          "title": "Configure battery",
+          "description": "The battery identity is checked before changes are saved.",
+          "data": {
+            "host": "IP address",
+            "port": "Port",
+            "scan_interval": "Update interval (seconds)"
+          }
+        }
+      }
     }
   },
   "options": {
@@ -83,8 +125,13 @@
         }
       }
     },
+    "abort": {
+      "configuration_changed": "The configuration changed while this form was open. Start again.",
+      "membership_locked": "Battery configuration cannot be changed here after migration."
+    },
     "error": {
       "invalid_name": "Provide a valid name",
+      "cannot_identify": "The device identity is missing or does not match discovery",
       "cannot_remove_last_device": "At least one device must remain configured",
       "device_already_configured": "This device is already configured",
       "device_not_found": "Selected device not found",

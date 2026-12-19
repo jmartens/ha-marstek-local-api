@@ -2,6 +2,8 @@
 from typing import Final
 
 DOMAIN: Final = "marstek_local_api"
+MIGRATION_KEY: Final = "subentry_migration"
+BATTERY: Final = "battery"
 
 # Configuration keys
 CONF_PORT: Final = "port"

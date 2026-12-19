@@ -155,6 +155,19 @@ class SharedPortTests(unittest.IsolatedAsyncioTestCase):
         await self.respond(second, payload, {"ok": 2})
         self.assertEqual(await waiting, {"ok": 2})
 
+    async def test_wrong_response_port_cannot_validate_endpoint(self):
+        client = self.client("192.0.2.1")
+        sent = asyncio.Queue()
+        client._send_to_host = sent.put
+        command = asyncio.create_task(client.send_command("one", timeout=1))
+        payload = await asyncio.wait_for(sent.get(), 1)
+        response = json.dumps({"id": json.loads(payload)["id"], "result": {"ok": True}})
+        await client._handle_message(response.encode(), (client.host, 30001))
+        await asyncio.sleep(0)
+        self.assertFalse(command.done())
+        await client._handle_message(response.encode(), (client.host, client.remote_port))
+        self.assertEqual(await command, {"ok": True})
+
     async def test_timeout_and_retry_hold_lock_until_cycle_finishes(self):
         first, second = self.client("192.0.2.1"), self.client("192.0.2.2")
         sent = asyncio.Queue()

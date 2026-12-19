@@ -112,16 +112,17 @@ class MarstekModeButton(CoordinatorEntity, ButtonEntity):
         super().__init__(coordinator)
         self._mode = mode
         self._attr_has_entity_name = True
-        device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
+        device = getattr(coordinator, "device_data", entry.data)
+        device_mac = device.get("ble_mac") or device.get("wifi_mac")
         self._attr_unique_id = f"{device_mac}_{mode.lower()}_mode_button"
         self._attr_name = name
         self._attr_icon = icon
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_mac)},
-            name=f"Marstek {entry.data['device']}",
+            name=f"Marstek {device['device']}",
             manufacturer="Marstek",
-            model=entry.data["device"],
-            sw_version=str(entry.data.get("firmware", "Unknown")),
+            model=device["device"],
+            sw_version=str(device.get("firmware", "Unknown")),
         )
 
     @property

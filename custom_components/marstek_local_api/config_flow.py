@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -12,12 +14,14 @@ from homeassistant.components import dhcp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .api import MarstekAPIError, MarstekUDPClient
 from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .migration import MIGRATION_KEY, VERSION as CONFIG_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +31,108 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
     }
 )
+
+
+def _device_macs(device: dict[str, Any]) -> set[str]:
+    """Return comparable BLE and Wi-Fi identifiers without changing stored IDs."""
+    return {
+        str(mac).replace(":", "").replace("-", "").replace(".", "").casefold()
+        for key in ("ble_mac", "wifi_mac")
+        if (mac := device.get(key))
+    }
+
+
+def _valid_reported_mac(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    mac = value.replace(":", "").replace("-", "").replace(".", "").casefold()
+    return bool(re.fullmatch(r"[0-9a-f]{12}", mac)) and mac not in {
+        "000000000000", "ffffffffffff"
+    }
+
+
+def _device_conflicts(
+    hass: HomeAssistant,
+    candidate: dict[str, Any],
+    *,
+    exclude_entry_id: str | None = None,
+    exclude_subentry_id: str | None = None,
+) -> bool:
+    """Check all configured systems, not just a combined config-entry ID."""
+    macs = _device_macs(candidate)
+    endpoint = (
+        str(candidate.get(CONF_HOST) or "").casefold(),
+        candidate.get(CONF_PORT, DEFAULT_PORT),
+    )
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.data.get(MIGRATION_KEY):
+            devices = [
+                subentry.data
+                for subentry in entry.subentries.values()
+                if not (
+                    entry.entry_id == exclude_entry_id
+                    and subentry.subentry_id == exclude_subentry_id
+                )
+            ]
+        else:
+            devices = list(entry.data.get("devices", []))
+            if CONF_HOST in entry.data:
+                devices.append(entry.data)
+            devices.extend(subentry.data for subentry in entry.subentries.values())
+        for device in devices:
+            other_endpoint = (
+                str(device.get(CONF_HOST) or "").casefold(),
+                device.get(CONF_PORT, DEFAULT_PORT),
+            )
+            if macs & _device_macs(device) or (
+                endpoint[0] and endpoint == other_endpoint
+            ):
+                return True
+    return False
+
+
+def _historical_registry_conflict(
+    hass: HomeAssistant, entry: ConfigEntry, device: dict[str, Any]
+) -> str | None:
+    """Avoid splitting or silently changing the identity of a retained device."""
+    from .binary_sensor import BINARY_SENSOR_TYPES
+    from .sensor import PV_SENSOR_TYPES, SENSOR_TYPES
+
+    identities = _device_macs(device)
+    preferred = device.get("ble_mac") or device.get("wifi_mac")
+    suffixes = tuple(
+        "_" + description.key
+        for description in (*SENSOR_TYPES, *PV_SENSOR_TYPES, *BINARY_SENSOR_TYPES)
+    ) + ("_auto_mode_button", "_ai_mode_button", "_manual_mode_button")
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    for registered in devices.devices:
+        for domain, identifier in registered.identifiers:
+            if domain != DOMAIN or identifier.startswith("system_"):
+                continue
+            if not identities & _device_macs({"ble_mac": identifier}):
+                continue
+            if registered.config_entry_id != entry.entry_id:
+                return "registry_owned_elsewhere"
+            if identifier != preferred:
+                return "registry_identity_mismatch"
+    for existing_entry in hass.config_entries.async_entries(DOMAIN):
+        stored_ids = set()
+        for entity in er.async_entries_for_config_entry(entities, existing_entry.entry_id):
+            if entity.platform != DOMAIN:
+                continue
+            for suffix in suffixes:
+                if entity.unique_id.endswith(suffix):
+                    stored_ids.add(entity.unique_id.removesuffix(suffix))
+                    break
+        for stored_id in stored_ids:
+            if not identities & _device_macs({"ble_mac": stored_id}):
+                continue
+            if existing_entry.entry_id != entry.entry_id:
+                return "registry_owned_elsewhere"
+            if stored_id != preferred:
+                return "registry_identity_mismatch"
+    return None
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemeral_port: bool = False) -> dict[str, Any]:
@@ -66,7 +172,14 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemera
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Marstek Local API."""
 
-    VERSION = 1
+    VERSION = CONFIG_VERSION
+
+    @classmethod
+    def async_get_supported_subentry_types(
+        cls, config_entry: ConfigEntry
+    ) -> dict[str, type[config_entries.ConfigSubentryFlow]]:
+        """Expose battery configuration without associating registry records."""
+        return {"battery": BatterySubentryFlow}
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -178,6 +291,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Check if user selected "All devices"
         if selected == "__all__":
+            candidates = [
+                {**d, CONF_HOST: d["ip"], CONF_PORT: DEFAULT_PORT}
+                for d in self._discovered_devices
+            ]
+            if any(not _device_macs(device) for device in candidates):
+                return self.async_abort(reason="cannot_identify")
+            for index, device in enumerate(candidates):
+                if _device_conflicts(self.hass, device) or any(
+                    _device_macs(device) & _device_macs(other)
+                    or (device[CONF_HOST], device[CONF_PORT])
+                    == (other[CONF_HOST], other[CONF_PORT])
+                    for other in candidates[:index]
+                ):
+                    return self.async_abort(reason="already_configured")
             # Create multi-device entry using combined BLE MACs for uniqueness
             all_ble_macs = sorted(
                 {
@@ -194,6 +321,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
 
+            if any(_device_conflicts(self.hass, device) for device in candidates):
+                return self.async_abort(reason="already_configured")
             return self.async_create_entry(
                 title=f"Marstek System ({len(self._discovered_devices)} batteries)",
                 data={
@@ -220,6 +349,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "device_not_found"
             return self.async_show_form(step_id="discovery", errors=errors)
 
+        if not _device_macs(device):
+            return self.async_abort(reason="cannot_identify")
+        if _device_conflicts(
+            self.hass, {**device, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+        ):
+            return self.async_abort(reason="already_configured")
+
         # Check if already configured
         unique_id = device.get("ble_mac")
         if not unique_id:
@@ -228,6 +364,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(unique_id)
             self._abort_if_unique_id_configured()
 
+        if _device_conflicts(
+            self.hass, {**device, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+        ):
+            return self.async_abort(reason="already_configured")
         # Create entry for single device
         return self.async_create_entry(
             title=f"{device['name']} ({device['ip']})",
@@ -250,6 +390,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 info = await validate_input(self.hass, user_input)
+                if not _device_macs(info):
+                    return self.async_abort(reason="cannot_identify")
+                if _device_conflicts(self.hass, {**info, **user_input}):
+                    return self.async_abort(reason="already_configured")
 
                 # Check if already configured
                 unique_id = info.get("ble_mac")
@@ -259,6 +403,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await self.async_set_unique_id(unique_id)
                     self._abort_if_unique_id_configured()
 
+                if _device_conflicts(self.hass, {**info, **user_input}):
+                    return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
                     title=info["title"],
                     data={
@@ -273,6 +419,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             except CannotConnect:
                 errors["base"] = "cannot_connect"
+            except AbortFlow:
+                raise
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
@@ -293,11 +441,59 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Validate the device using ephemeral port to avoid conflicts
         try:
+            subentries = [
+                (entry, subentry)
+                for entry in self._async_current_entries()
+                if entry.data.get(MIGRATION_KEY)
+                for subentry in entry.subentries.values()
+                if subentry.subentry_type == "battery"
+            ]
+            advertised = [
+                (entry, subentry)
+                for entry, subentry in subentries
+                if _device_macs({"wifi_mac": mac}) & _device_macs(subentry.data)
+            ]
+            if len(advertised) > 1:
+                return self.async_abort(reason="already_configured")
+            port = advertised[0][1].data.get(CONF_PORT, DEFAULT_PORT) if advertised else DEFAULT_PORT
             info = await validate_input(
                 self.hass,
-                {CONF_HOST: host, CONF_PORT: DEFAULT_PORT},
+                {CONF_HOST: host, CONF_PORT: port},
                 use_ephemeral_port=True
             )
+
+            if not _device_macs(info):
+                return self.async_abort(reason="cannot_identify")
+            matches = [
+                (entry, subentry)
+                for entry, subentry in subentries
+                if _device_macs(info) & _device_macs(subentry.data)
+            ]
+            if len(matches) > 1 or (advertised and matches != advertised):
+                return self.async_abort(reason="already_configured")
+            if matches:
+                entry, subentry = matches[0]
+                identity_key = "ble_mac" if subentry.data.get("ble_mac") else "wifi_mac"
+                if not (
+                    _device_macs({identity_key: subentry.data.get(identity_key)})
+                    & _device_macs({identity_key: info.get(identity_key)})
+                ):
+                    return self.async_abort(reason="cannot_identify")
+                updated = {**subentry.data, CONF_HOST: host}
+                if _device_conflicts(
+                    self.hass, updated, exclude_entry_id=entry.entry_id,
+                    exclude_subentry_id=subentry.subentry_id,
+                ):
+                    _LOGGER.warning("Ignoring DHCP address %s: endpoint already configured", host)
+                    return self.async_abort(reason="already_configured")
+                self.hass.config_entries.async_update_subentry(
+                    entry, subentry, data=updated
+                )
+                return self.async_abort(reason="already_configured")
+            if _device_conflicts(
+                self.hass, {**info, CONF_HOST: host, CONF_PORT: port}
+            ):
+                return self.async_abort(reason="already_configured")
 
             # Check if already configured
             unique_id = info.get("ble_mac")
@@ -322,6 +518,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         except CannotConnect:
             return self.async_abort(reason="cannot_connect")
+        except AbortFlow:
+            raise
         except Exception:  # pylint: disable=broad-except
             _LOGGER.exception("Unexpected exception during DHCP discovery")
             return self.async_abort(reason="unknown")
@@ -332,6 +530,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Confirm discovery."""
         if user_input is not None:
             device_info = self.context["device_info"]
+            if _device_conflicts(self.hass, device_info):
+                return self.async_abort(reason="already_configured")
             return self.async_create_entry(
                 title=self.context["title_placeholders"]["name"],
                 data=device_info,
@@ -348,14 +548,166 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return OptionsFlow(config_entry)
 
 
+class BatterySubentryFlow(config_entries.ConfigSubentryFlow):
+    """Add and reconfigure batteries."""
+
+    def __init__(self) -> None:
+        self._original_data: dict[str, Any] | None = None
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+        """Validate a battery before adding it to the system."""
+        entry = self._get_entry()
+        if not entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="entry_not_ready")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                info = await validate_input(self.hass, user_input)
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Failed to validate added battery")
+                errors["base"] = "cannot_connect"
+            else:
+                if self.hass.config_entries.async_get_entry(entry.entry_id) is not entry:
+                    return self.async_abort(reason="configuration_changed")
+                mac = info.get("ble_mac") or info.get("wifi_mac")
+                if not _valid_reported_mac(mac) or any(
+                    info.get(key) and not _valid_reported_mac(info[key])
+                    for key in ("ble_mac", "wifi_mac")
+                ):
+                    errors["base"] = "cannot_identify"
+                else:
+                    device = {
+                        **user_input,
+                        "ble_mac": info.get("ble_mac"),
+                        "wifi_mac": info.get("wifi_mac"),
+                        "device": info.get("device") or "Marstek Device",
+                        "firmware": info.get("firmware") or 0,
+                    }
+                    if _device_conflicts(self.hass, device):
+                        errors["base"] = "device_already_configured"
+                    elif conflict := _historical_registry_conflict(self.hass, entry, device):
+                        errors["base"] = conflict
+                    else:
+                        return self.async_create_entry(
+                            title=f"{device['device']} ({mac})",
+                            data=device,
+                            unique_id=mac,
+                        )
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST): vol.All(cv.string, str.strip, vol.Length(min=1)),
+                    vol.Required(CONF_PORT, default=DEFAULT_PORT):
+                        vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                    vol.Required(
+                        "scan_interval",
+                        default=entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=15, max=900)),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ):
+        """Validate endpoint and identity before updating the battery."""
+        entry = self._get_entry()
+        subentry = entry.subentries.get(self._reconfigure_subentry_id)
+        if subentry is None:
+            return self.async_abort(reason="configuration_changed")
+        if self._original_data is None:
+            self._original_data = deepcopy(dict(subentry.data))
+        original = self._original_data
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if dict(subentry.data) != original:
+                return self.async_abort(reason="configuration_changed")
+            try:
+                info = await validate_input(self.hass, user_input)
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Failed to validate reconfigured battery")
+                errors["base"] = "cannot_connect"
+            else:
+                current = entry.subentries.get(subentry.subentry_id)
+                if current is None or dict(current.data) != original:
+                    return self.async_abort(reason="configuration_changed")
+                identity_key = "ble_mac" if original.get("ble_mac") else "wifi_mac"
+                if not (
+                    _device_macs({identity_key: original.get(identity_key)})
+                    & _device_macs({identity_key: info.get(identity_key)})
+                ):
+                    errors["base"] = "identity_mismatch"
+                elif _device_conflicts(
+                    self.hass,
+                    {**original, **user_input},
+                    exclude_entry_id=entry.entry_id,
+                    exclude_subentry_id=subentry.subentry_id,
+                ):
+                    errors["base"] = "device_already_configured"
+                else:
+                    return self.async_update_and_abort(
+                        entry,
+                        current,
+                        data={**original, **user_input},
+                    )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST, default=original[CONF_HOST]):
+                        vol.All(cv.string, str.strip, vol.Length(min=1)),
+                    vol.Required(CONF_PORT, default=original.get(CONF_PORT, DEFAULT_PORT)):
+                        vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                    vol.Required(
+                        "scan_interval",
+                        default=original.get(
+                            "scan_interval",
+                            entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=15, max=900)),
+                }
+            ),
+            errors=errors,
+        )
+
+
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Marstek Local API."""
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialise the options flow."""
-        self.config_entry = config_entry
-        self._devices: list[dict[str, Any]] = list(config_entry.data.get("devices", []))
+        self._data_snapshot = deepcopy(dict(config_entry.data))
+        self._options_snapshot = deepcopy(dict(config_entry.options))
+        self._subentry_snapshot = self._snapshot_subentries(config_entry)
+        self._devices: list[dict[str, Any]] = deepcopy(config_entry.data.get("devices", []))
         self._discovered_devices: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _snapshot_subentries(entry: ConfigEntry) -> dict[str, tuple]:
+        return {
+            subentry_id: (
+                deepcopy(dict(subentry.data)),
+                subentry.title,
+                subentry.unique_id,
+            )
+            for subentry_id, subentry in entry.subentries.items()
+        }
+
+    def _configuration_changed(self) -> bool:
+        """Avoid overwriting another flow's changes with an old snapshot."""
+        return (
+            self.config_entry.data != self._data_snapshot
+            or self.config_entry.options != self._options_snapshot
+            or self._snapshot_subentries(self.config_entry) != self._subentry_snapshot
+        )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -365,7 +717,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             "scan_interval": "Adjust update interval",
         }
 
-        if self._devices:
+        if self._devices and not self.config_entry.data.get(MIGRATION_KEY):
             actions.update(
                 {
                     "rename_device": "Rename a device",
@@ -399,7 +751,11 @@ class OptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Adjust polling interval."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, **user_input}
+            )
 
         return self.async_show_form(
             step_id="scan_interval",
@@ -419,6 +775,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Rename an existing device in a multi-device configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -430,6 +788,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         }
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             device_index = user_input["device"]
             new_name: str = user_input["name"].strip()
 
@@ -440,7 +800,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             else:
                 current_device = self._devices[device_index]
                 if current_device.get("device") == new_name:
-                    return self.async_create_entry(title="", data={})
+                    return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
                 updated_devices = list(self._devices)
                 updated_device = dict(updated_devices[device_index])
@@ -453,7 +813,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                     data=new_data,
                 )
                 self._devices = updated_devices
-                return self.async_create_entry(title="", data={})
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
         default_index = 0
         default_name = (
@@ -477,6 +837,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Remove a device from a multi-device configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -491,6 +853,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         }
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             if errors:
                 return self.async_show_form(
                     step_id="remove_device",
@@ -520,7 +884,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                         data=new_data,
                     )
                     self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
         return self.async_show_form(
             step_id="remove_device",
@@ -536,6 +900,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Discover and add a new device to the configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -560,6 +926,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         discovered_options["manual"] = "Manual IP entry"
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             selection = user_input["device"]
 
             if selection == "manual":
@@ -572,9 +940,28 @@ class OptionsFlow(config_entries.OptionsFlow):
             if not device:
                 errors["base"] = "device_not_found"
             else:
-                if (
-                    device.get("ble_mac") in existing_macs
-                    or device.get("wifi_mac") in existing_macs
+                try:
+                    info = await validate_input(
+                        self.hass, {CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+                    )
+                except CannotConnect:
+                    errors["base"] = "cannot_connect"
+                    info = None
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Failed to validate discovered device")
+                    errors["base"] = "unknown"
+                    info = None
+                if self._configuration_changed():
+                    return self.async_abort(reason="configuration_changed")
+                if info is None:
+                    pass
+                elif not _device_macs({"ble_mac": info.get("ble_mac")}) or not (
+                    _device_macs({"ble_mac": info.get("ble_mac")})
+                    & _device_macs({"ble_mac": device.get("ble_mac")})
+                ):
+                    errors["base"] = "cannot_identify"
+                elif _device_conflicts(
+                    self.hass, {**info, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
                 ):
                     errors["base"] = "device_already_configured"
                 else:
@@ -583,10 +970,10 @@ class OptionsFlow(config_entries.OptionsFlow):
                         {
                             CONF_HOST: device["ip"],
                             CONF_PORT: DEFAULT_PORT,
-                            "wifi_mac": device.get("wifi_mac"),
-                            "ble_mac": device.get("ble_mac"),
-                            "device": device["name"],
-                            "firmware": device["firmware"],
+                            "wifi_mac": info.get("wifi_mac"),
+                            "ble_mac": info.get("ble_mac"),
+                            "device": info["device"],
+                            "firmware": info["firmware"],
                         }
                     )
                     new_data = {**self.config_entry.data, "devices": updated_devices}
@@ -595,7 +982,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                         data=new_data,
                     )
                     self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
         return self.async_show_form(
             step_id="add_device",
@@ -611,25 +998,27 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Add a device via manual IP entry."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             try:
                 info = await validate_input(
                     self.hass,
                     user_input,
                 )
 
-                mac = info.get("ble_mac") or info.get("wifi_mac")
-                if any(
-                    mac
-                    and mac
-                    == (device.get("ble_mac") or device.get("wifi_mac"))
-                    for device in self._devices
-                ):
+                if self._configuration_changed():
+                    return self.async_abort(reason="configuration_changed")
+                if not _device_macs(info):
+                    errors["base"] = "cannot_identify"
+                elif _device_conflicts(self.hass, {**info, **user_input}):
                     errors["base"] = "device_already_configured"
                 else:
                     updated_devices = list(self._devices)
@@ -649,7 +1038,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                         data=new_data,
                     )
                     self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
             except CannotConnect:
                 errors["base"] = "cannot_connect"

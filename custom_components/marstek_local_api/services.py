@@ -91,6 +91,36 @@ SERVICE_SET_PASSIVE_MODE_SCHEMA = vol.Schema(
 )
 
 
+def _active_device(
+    hass: HomeAssistant, device_id: str
+) -> tuple[dr.DeviceEntry, str]:
+    """Resolve a live device or an unambiguous legacy composite split."""
+    registry = dr.async_get(hass)
+    device = registry.async_get(
+        device_id, include_composite_devices=False, include_child_devices=False
+    )
+    candidates = (
+        [device] if device else registry.async_get_devices_for_composite_device_id(device_id)
+    )
+    if not candidates:
+        raise HomeAssistantError(f"Unknown device_id: {device_id}")
+    domain_data = hass.data.get(DOMAIN, {})
+    active = [candidate for candidate in candidates if candidate.config_entry_id in domain_data]
+    if not active:
+        raise HomeAssistantError(
+            f"Device {device_id} is not part of an active Marstek config entry"
+        )
+    if len(active) != 1:
+        raise HomeAssistantError(
+            f"Device {device_id} belongs to multiple active Marstek entries"
+        )
+    return active[0], active[0].config_entry_id
+
+
+def _normalize_device_identifier(value: str) -> str:
+    return value.replace(":", "").replace("-", "").replace(".", "").casefold()
+
+
 def _resolve_device_context(
     hass: HomeAssistant,
     device_id: str,
@@ -100,63 +130,40 @@ def _resolve_device_context(
     if not domain_data:
         raise HomeAssistantError("Integration has no active entries")
 
-    device_registry = dr.async_get(hass)
-    device_entry = device_registry.async_get(device_id)
-    if not device_entry:
-        raise HomeAssistantError(f"Unknown device_id: {device_id}")
-
-    if not device_entry.config_entries:
+    device_entry, entry_id = _active_device(hass, device_id)
+    coordinator = domain_data[entry_id].get(DATA_COORDINATOR)
+    identifiers = {
+        identifier for domain, identifier in device_entry.identifiers if domain == DOMAIN
+    }
+    if not identifiers:
+        raise HomeAssistantError(f"Device {device_id} lacks Marstek identifiers")
+    if any(identifier.startswith("system_") for identifier in identifiers):
         raise HomeAssistantError(
-            f"Device {device_id} is not associated with any Marstek config entry"
+            f"Device {device_id} targets the aggregate system; please choose a specific battery device"
         )
 
-    for entry_id in device_entry.config_entries:
-        entry_payload = domain_data.get(entry_id)
-        if not entry_payload:
-            continue
-
-        coordinator = entry_payload.get(DATA_COORDINATOR)
-        if coordinator is None:
-            continue
-
-        if isinstance(coordinator, MarstekDataUpdateCoordinator):
+    if isinstance(coordinator, MarstekDataUpdateCoordinator):
+        mac = coordinator._device_mac
+        if mac and any(
+            _normalize_device_identifier(identifier) == _normalize_device_identifier(mac)
+            for identifier in identifiers
+        ):
             return coordinator, None, None
-
-        device_identifier: str | None = None
-        for domain, identifier in device_entry.identifiers:
-            if domain == DOMAIN:
-                device_identifier = identifier
-                break
-
-        if not device_identifier:
-            raise HomeAssistantError(
-                f"Device {device_id} lacks Marstek identifiers"
+    elif isinstance(coordinator, MarstekMultiDeviceCoordinator):
+        matches = [
+            (mac, candidate)
+            for mac, candidate in coordinator.device_coordinators.items()
+            if any(
+                _normalize_device_identifier(identifier) == _normalize_device_identifier(mac)
+                for identifier in identifiers
             )
-
-        if device_identifier.startswith("system_"):
-            raise HomeAssistantError(
-                f"Device {device_id} targets the aggregate system; please choose a specific battery device"
-            )
-
-        device_coordinator = coordinator.device_coordinators.get(device_identifier)
-        if device_coordinator is None:
-            # Fallback to case-insensitive comparison
-            for mac, candidate in coordinator.device_coordinators.items():
-                if mac.lower() == device_identifier.lower():
-                    device_coordinator = candidate
-                    device_identifier = mac
-                    break
-
-        if device_coordinator is None:
-            raise HomeAssistantError(
-                f"Could not find device coordinator for device {device_id}"
-            )
-
-        return device_coordinator, coordinator, device_identifier
-
-    raise HomeAssistantError(
-        f"Device {device_id} is not part of an active Marstek config entry"
-    )
+        ]
+        if len(matches) == 1:
+            mac, child = matches[0]
+            return child, coordinator, mac
+        if len(matches) > 1:
+            raise HomeAssistantError(f"Device {device_id} matches multiple battery coordinators")
+    raise HomeAssistantError(f"Could not find device coordinator for device {device_id}")
 
 
 async def _refresh_after_write(
@@ -206,28 +213,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             return
 
         if device_id:
-            device_registry = dr.async_get(hass)
-            device_entry = device_registry.async_get(device_id)
-            if not device_entry:
-                raise HomeAssistantError(f"Unknown device_id: {device_id}")
-
-            if not device_entry.config_entries:
-                raise HomeAssistantError(
-                    f"Device {device_id} is not associated with any Marstek config entry"
-                )
-
-            refreshed = False
-            for candidate_entry_id in device_entry.config_entries:
-                entry_payload = domain_data.get(candidate_entry_id)
-                if not entry_payload:
-                    continue
-                await _async_refresh_entry(candidate_entry_id, entry_payload)
-                refreshed = True
-
-            if not refreshed:
-                raise HomeAssistantError(
-                    f"Device {device_id} is not part of an active Marstek config entry"
-                )
+            _, candidate_entry_id = _active_device(hass, device_id)
+            await _async_refresh_entry(candidate_entry_id, domain_data[candidate_entry_id])
             return
 
         if entry_id:

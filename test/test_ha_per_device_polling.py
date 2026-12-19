@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+import time
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,7 @@ from homeassistant.helpers import frame
 from custom_components.marstek_local_api import async_unload_entry
 from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 from custom_components.marstek_local_api import coordinator as coordinator_module
+from custom_components.marstek_local_api import sensor as sensor_module
 
 
 def make_config_entry(devices):
@@ -37,13 +39,18 @@ class FakeAPI:
     """Mock device transport while keeping Home Assistant scheduling real."""
 
     instances = []
+    unavailable = set()
 
     def __init__(self, hass, host, port, remote_port):
         self.host = host
         self.disconnected = False
+        self.connected = False
         self.instances.append(self)
 
     async def connect(self):
+        if self.host in self.unavailable:
+            raise OSError("offline")
+        self.connected = True
         return None
 
     async def disconnect(self):
@@ -65,6 +72,7 @@ class PerDevicePollingHomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.blocked_host = None
         self.poll_started = asyncio.Event()
         FakeAPI.instances = []
+        FakeAPI.unavailable = set()
 
         async def poll_device(child):
             self.calls[child.api.host] += 1
@@ -72,6 +80,12 @@ class PerDevicePollingHomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.poll_started.set()
             if child.api.host == self.blocked_host:
                 await asyncio.Event().wait()
+            if not child.api.connected:
+                try:
+                    await child.api.connect()
+                except OSError:
+                    return {}
+            child.category_last_updated["es"] = time.time()
             return {"es": {"bat_power": self.calls[child.api.host]}}
 
         self.patches = [
@@ -104,6 +118,107 @@ class PerDevicePollingHomeAssistantTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def device(mac, host, interval):
         return {"ble_mac": mac, "host": host, "port": 30000, "scan_interval": interval}
+
+    async def test_energy_totals_require_every_fresh_device_counter(self):
+        parent = self.make_parent([
+            self.device("one", "one", 60),
+            self.device("two", "two", 60),
+        ])
+        child_one = SimpleNamespace(
+            data={"es": {"total_grid_input_energy": 100}},
+            is_category_fresh=lambda category: True,
+        )
+        child_two = SimpleNamespace(
+            data={"es": {"total_grid_input_energy": 0}},
+            is_category_fresh=lambda category: True,
+        )
+        parent.device_coordinators["one"] = child_one
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        parent.device_coordinators["two"] = child_two
+        self.assertEqual(parent._calculate_aggregates()["total_grid_import"], 100)
+        child_two.data = {"es": {}}
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.data = {"es": {"total_grid_input_energy": float("nan")}}
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.data = {"es": {"total_grid_input_energy": 25}}
+        child_two.is_category_fresh = lambda category: False
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.is_category_fresh = lambda category: True
+        self.assertEqual(parent._calculate_aggregates()["total_grid_import"], 125)
+        parent.device_coordinators.clear()
+
+    async def test_measurements_require_every_member_and_fresh_inputs(self):
+        parent = self.make_parent([
+            self.device("one", "one", 60), self.device("two", "two", 60),
+        ])
+        one = SimpleNamespace(
+            data={"es": {"bat_power": 0}, "battery": {"rated_capacity": 100, "soc": 20}},
+            is_category_fresh=lambda category: True,
+        )
+        two = SimpleNamespace(
+            data={"es": {"bat_power": 25}, "battery": {"rated_capacity": 100, "soc": 60}},
+            is_category_fresh=lambda category: True,
+        )
+        parent.device_coordinators["one"] = one
+        self.assertIsNone(parent._calculate_aggregates()["total_battery_power"])
+        parent.device_coordinators["two"] = two
+        self.assertEqual(parent._calculate_aggregates()["total_battery_power"], 25)
+        self.assertEqual(parent._calculate_aggregates()["average_soc"], 40)
+        two.is_category_fresh = lambda category: category != "es"
+        self.assertIsNone(parent._calculate_aggregates()["total_battery_power"])
+        self.assertEqual(parent._calculate_aggregates()["average_soc"], 40)
+        two.data["battery"]["soc"] = None
+        self.assertIsNone(parent._calculate_aggregates()["average_soc"])
+        parent.device_coordinators.clear()
+
+    async def test_partial_startup_registers_frozen_system_identity(self):
+        parent = self.make_parent([
+            self.device("one", "one", 60),
+            self.device("two", "two", 60),
+        ])
+        self.hass.data[DOMAIN] = {
+            self.entry.entry_id: {DATA_COORDINATOR: parent},
+        }
+        parent.device_coordinators["one"] = SimpleNamespace(device_model="VenusC")
+        parent.system_id = "legacy_identity"
+        entities = []
+        await sensor_module.async_setup_entry(self.hass, self.entry, entities.extend)
+        aggregates = [
+            entity for entity in entities
+            if isinstance(entity, sensor_module.MarstekAggregateSensor)
+        ]
+        self.assertTrue(aggregates)
+        self.assertTrue(all(entity.unique_id.startswith("legacy_identity_") for entity in aggregates))
+        parent.device_coordinators.clear()
+
+    async def test_initial_connect_failure_recovers_without_reload(self):
+        FakeAPI.unavailable.add("offline")
+        parent = self.make_parent([
+            self.device("one", "online", 0.5),
+            self.device("two", "offline", 0.08),
+        ])
+        parent.system_id = "frozen"
+        await parent.async_setup()
+        await parent.async_refresh()
+        self.assertEqual(parent.get_device_macs(), ["one", "two"])
+        self.hass.data[DOMAIN] = {
+            self.entry.entry_id: {DATA_COORDINATOR: parent},
+        }
+        entities = []
+        await sensor_module.async_setup_entry(self.hass, self.entry, entities.extend)
+        aggregate = next(
+            item for item in entities
+            if item.unique_id == "frozen_system_total_power"
+        )
+        self.assertFalse(aggregate.available)
+        self.assertIsNone(aggregate.native_value)
+        FakeAPI.unavailable.clear()
+        self.poll_events["offline"].clear()
+        await asyncio.wait_for(self.poll_events["offline"].wait(), 1.5)
+        await asyncio.sleep(0)
+        self.assertTrue(aggregate.available)
+        self.assertEqual(aggregate.native_value, self.calls["online"] + self.calls["offline"])
+        self.assertEqual(aggregate.unique_id, "frozen_system_total_power")
 
     async def test_real_independent_timers_refresh_and_aggregate_listener(self):
         parent = self.make_parent([

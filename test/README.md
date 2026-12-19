@@ -28,11 +28,46 @@ Standalone test tool that:
 
 `test_ha_per_device_polling.py` runs against the installed Home Assistant Core
 coordinator classes. It mocks UDP device communication and verifies independent
-poll schedules, aggregate listeners, and config-entry unload cleanup. Run it
+poll schedules, aggregate listeners, safe handling of missing or stale energy
+counters, partial-startup system identities, and config-entry unload cleanup.
+Run it
 with a Python environment containing Home Assistant Core:
 
 ```bash
 python -m unittest -v test.test_ha_per_device_polling
+```
+
+### Home Assistant subentry registry safety
+
+`test_ha_subentry_registry.py` exercises the real Core registries without
+hardware or persistent storage. It checks that explicitly moving a device and
+re-registering an entity preserve their IDs, but removing that subentry deletes
+both records. It also checks that records left associated only with the parent
+entry survive native subentry removal:
+
+```bash
+python -m unittest -v test.test_ha_subentry_registry
+```
+
+In Core 2026.11.3, the native subentry-delete websocket command calls
+`async_remove_subentry` directly, without an integration deletion hook.
+Core then clears the associated device and entity records. Parent-owned
+records are not cleared by subentry removal. Removing the parent entry is a
+different operation and may remove its registry records.
+
+`test_ha_migration.py` tests the real config-entry and registry APIs with
+mocked communications: offline single/multi migration, interrupted migration,
+ambiguous or conflicting identities, preserved IDs and options, validated add
+and reconfiguration flows, runtime setup, and registry-safe native deletion
+followed by reload. It also checks service routing through real registry splits
+of legacy composite-device IDs, DHCP address changes and endpoint conflicts,
+and rejects ambiguous active splits. Full Core
+platform setup and reload tests verify that entity/device IDs survive a
+single-to-multi transition, and that an offline member can recover without
+recreating the aggregate entity.
+
+```bash
+python -m unittest -v test.test_ha_migration
 ```
 
 ### Standalone stub tests

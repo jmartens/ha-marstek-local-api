@@ -584,19 +584,29 @@ async def async_setup_entry(
                         )
                     )
 
-        # Add aggregate/system sensors
-        # Create a synthetic unique ID for the system device
-        all_macs = sorted(coordinator.get_device_macs())
-        system_unique_id = "_".join(all_macs)
-
-        for description in AGGREGATE_SENSOR_TYPES:
-            entities.append(
-                MarstekAggregateSensor(
-                    coordinator=coordinator,
-                    entity_description=description,
-                    system_unique_id=system_unique_id,
-                    device_count=len(all_macs),
+        configured_macs = [
+            d.get("ble_mac") or d.get("wifi_mac") for d in coordinator.devices
+        ]
+        system_unique_id = coordinator.system_id
+        if not system_unique_id and (
+            configured_macs
+            and all(configured_macs)
+            and len(set(configured_macs)) == len(configured_macs)
+        ):
+            system_unique_id = "_".join(sorted(configured_macs))
+        if configured_macs and system_unique_id:
+            for description in AGGREGATE_SENSOR_TYPES:
+                entities.append(
+                    MarstekAggregateSensor(
+                        coordinator=coordinator,
+                        entity_description=description,
+                        system_unique_id=system_unique_id,
+                        device_count=len(configured_macs),
+                    )
                 )
+        else:
+            _LOGGER.warning(
+                "Not creating aggregate sensors: system identity is unavailable"
             )
 
     else:
@@ -640,14 +650,15 @@ class MarstekSensor(CoordinatorEntity, SensorEntity):
         super().__init__(coordinator)
         self.entity_description = entity_description
         self._attr_has_entity_name = True
-        device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
+        device = getattr(coordinator, "device_data", entry.data)
+        device_mac = device.get("ble_mac") or device.get("wifi_mac")
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_mac)},
-            name=f"Marstek {entry.data['device']}",
+            name=f"Marstek {device['device']}",
             manufacturer="Marstek",
-            model=entry.data["device"],
-            sw_version=str(entry.data.get("firmware", "Unknown")),
+            model=device["device"],
+            sw_version=str(device.get("firmware", "Unknown")),
         )
 
     @property
@@ -765,6 +776,5 @@ class MarstekAggregateSensor(CoordinatorEntity, SensorEntity):
         """Return if entity is available - keep sensors available if we have data."""
         if self.entity_description.available_fn:
             return self.entity_description.available_fn(self.coordinator.data)
-        # Keep entity available if we have any aggregate data (prevents "unknown" on transient failures)
-        aggregates = self.coordinator.data.get("aggregates", {})
-        return aggregates is not None and len(aggregates) > 0
+        data = self.coordinator.data or {}
+        return bool(data.get("aggregates")) and self.native_value is not None

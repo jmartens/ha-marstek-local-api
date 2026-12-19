@@ -42,10 +42,19 @@ Or:
 3. If discovery misses a unit, choose **Manual IP entry** and provide the host/port you noted earlier.
 
 After setup you can return to **Settings → Devices & Services → Marstek Local API → Configure** to:
-- Rename devices, adjust the polling interval, or add/remove batteries to the existing multi-device entry.
-- Trigger discovery again when new batteries join the network.
+- Adjust the default polling interval (15–900 seconds). Other existing options
+  are preserved.
 
-> **Important:** If you want all batteries to live under the same config entry (and keep the virtual **Marstek System** device), use the integration’s **Configure** button to add/remove batteries. The default Home Assistant “Add Device” button creates a brand-new config entry and a separate virtual system device.
+Use **Configure battery** on a battery subentry to change its address, port, or
+individual polling interval (15–900 seconds). The battery must be reachable;
+its identity is checked before any changes are saved.
+DHCP-discovered address changes are applied to the matching battery after
+identity and endpoint checks; its port and polling interval are preserved.
+
+Use **Add battery** to add another reachable battery to a system. The address,
+port and reported MAC addresses are checked against all configured systems.
+The native subentry delete action also remains available; see the safety notes
+below before changing membership.
 
 
 <img width="442" height="442" alt="afbeelding" src="https://github.com/user-attachments/assets/45001642-412e-4c85-aace-b495639959ff" />
@@ -55,10 +64,43 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
 ## 4. Single Entry vs. Virtual System Battery
 
 - **Single-device entry**: created when you add an individual battery. Each entry exposes the battery’s entities and optional operating-mode controls.
-- **Multi-device entry**: created when you pick *All devices* or add more batteries through the options flow. The integration keeps one config entry containing all members and exposes a synthetic device called **“Marstek System”**.  
+- **Multi-device entry**: created when you pick *All devices*. The integration keeps one config entry containing all members and exposes a synthetic device called **“Marstek System”**.
   - The “system” device aggregates fleet metrics (total capacity, total grid import/export, combined state, etc.).  
   - Every physical battery still appears as its own device with per-pack entities.
   - Each battery polls independently using the configured base interval; the system values update when a battery reports. Polling tiers remain relative to each battery's base interval.
+
+Aggregate sensors keep the configured system identity even when a battery is
+offline at startup. Each aggregate measurement is unavailable until every
+configured battery has a fresh value for its inputs; failed connections are
+retried during polling without requiring a reload.
+
+Existing entries migrate without contacting the batteries. Battery configuration
+is stored in subentries, but physical devices and entities remain associated
+with the **parent entry**, not the subentry. This preserves their registry IDs
+and history if a subentry is deleted, but they will not appear as devices or
+entities *owned by that subentry* in the Home Assistant UI. Deleting a subentry
+stops polling that battery after reload; its parent-owned registry records
+remain. Removing the entire parent integration is different and can delete
+those records.
+
+The legacy system identifier is frozen at migration. If multiple historical
+system identities exist, migration stops rather than guessing. If an old system
+identity does not match all configured batteries, or membership differs from
+its original set, aggregate lifetime energy counters are
+unavailable to avoid writing incompatible totals into existing history. They
+resume only if the original set returns and its historical identity was safe.
+Other aggregate measurements reflect the current membership when all of its
+batteries have fresh data. A retained battery can be re-added to its original
+system when its reported registry identifier matches exactly. Re-adding it to
+another system or under a different identifier is rejected rather than silently
+splitting registry history. Contact the integration maintainers if migration
+reports ambiguous identities; do not delete registry records to force migration.
+
+Before upgrading or changing system membership, make a complete Home Assistant
+backup including configuration, registries, integration files, and recorder
+history; back up any external recorder database separately. To roll back, restore
+the matching backup and integration version, rather than assuming a code-only
+downgrade will reverse configuration or registry changes.
 
 <img width="1037" height="488" alt="afbeelding" src="https://github.com/user-attachments/assets/40bcb48a-02e6-4c85-85a4-73751265c6f8" />
 
