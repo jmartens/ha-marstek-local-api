@@ -5,10 +5,13 @@ from types import MappingProxyType
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import attr
+
 from homeassistant.config_entries import (
     ConfigEntries, ConfigEntry, ConfigEntryState, ConfigSubentry, current_entry,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
 
 import voluptuous as vol
@@ -597,4 +600,78 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
         self.assertEqual(len(first.subentries) + len(second.subentries), 3)
+
+    async def test_legacy_composite_service_targets_correct_domain_split(self):
+        first = self.make_entry(device("A", "one"))
+        await async_migrate_entry(self.hass, first)
+        other = ConfigEntry(
+            domain="other", title="Other", data={}, source="user",
+            entry_id="other", version=1, minor_version=1, unique_id=None,
+            options={}, discovery_keys=MappingProxyType({}), subentries_data=(),
+        )
+        self.hass.config_entries._entries[other.entry_id] = other
+        marstek_device = self.devices.async_get_or_create(
+            config_entry_id=first.entry_id, identifiers={(DOMAIN, "A")}
+        )
+        other_device = self.devices.async_get_or_create(
+            config_entry_id=other.entry_id, identifiers={("other", "A")}
+        )
+        for item in (marstek_device, other_device):
+            self.devices._devices[item.id] = attr.evolve(
+                item, composite_device_id="legacy-id",
+                composite_primary_config_entry=other.entry_id,
+            )
+        self.assertEqual(self.devices.async_get("legacy-id").config_entry_id, other.entry_id)
+        api = type("FakeAPI", (), {})()
+        api.set_es_mode = AsyncMock(return_value=True)
+        child = coordinator_module.MarstekDataUpdateCoordinator(
+            self.hass, api, "test", 1, "VenusC", config_entry=first, device_mac="A"
+        )
+        child.data = {}
+        self.hass.data[DOMAIN] = {first.entry_id: {DATA_COORDINATOR: child}}
+        await services_module.async_setup_services(self.hass)
+        with (
+            patch.object(services_module, "_refresh_after_write", new=AsyncMock()),
+            patch.object(child, "async_request_refresh", new=AsyncMock()) as refresh,
+        ):
+            await self.hass.services.async_call(
+                DOMAIN, "set_passive_mode",
+                {"device_id": "legacy-id", "power": 50, "duration": 30},
+                blocking=True,
+            )
+            api.set_es_mode.assert_awaited_once()
+            await self.hass.services.async_call(
+                DOMAIN, "request_data_sync", {"device_id": "legacy-id"}, blocking=True
+            )
+            refresh.assert_awaited_once()
+        await services_module.async_unload_services(self.hass)
+
+    async def test_ambiguous_composite_service_never_selects_a_battery(self):
+        first = self.make_entry(device("A", "one"))
+        second = self.make_entry(device("B", "two"), "other")
+        for entry, mac in ((first, "A"), (second, "B")):
+            registered = self.devices.async_get_or_create(
+                config_entry_id=entry.entry_id, identifiers={(DOMAIN, mac)}
+            )
+            self.devices._devices[registered.id] = attr.evolve(
+                registered, composite_device_id="legacy-id",
+                composite_primary_config_entry=first.entry_id,
+            )
+        self.hass.data[DOMAIN] = {
+            entry.entry_id: {DATA_COORDINATOR: object()} for entry in (first, second)
+        }
+        with self.assertRaisesRegex(HomeAssistantError, "multiple active Marstek"):
+            services_module._resolve_device_context(self.hass, "legacy-id")
+
+    async def test_retained_system_device_cannot_control_single_battery(self):
+        entry = self.make_entry(device("A", "one"))
+        system, _ = self.register(
+            entry, "system_entry_test", "entry_test_system_total_grid_import"
+        )
+        child = coordinator_module.MarstekDataUpdateCoordinator(
+            self.hass, object(), "test", 1, "VenusC", config_entry=entry, device_mac="A"
+        )
+        self.hass.data[DOMAIN] = {entry.entry_id: {DATA_COORDINATOR: child}}
+        with self.assertRaisesRegex(HomeAssistantError, "aggregate system"):
+            services_module._resolve_device_context(self.hass, system.id)
 

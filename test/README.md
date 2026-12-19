@@ -59,7 +59,8 @@ different operation and may remove its registry records.
 mocked communications: offline single/multi migration, interrupted migration,
 ambiguous or conflicting identities, preserved IDs and options, validated add
 and reconfiguration flows, runtime setup, and registry-safe native deletion
-followed by reload.
+followed by reload. It also checks service routing through real registry splits
+of legacy composite-device IDs and rejects ambiguous active splits.
 
 ```bash
 python -m unittest -v test.test_ha_migration
