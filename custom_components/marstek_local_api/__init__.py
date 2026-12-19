@@ -15,6 +15,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .migration import MIGRATION_KEY, async_migrate, battery_data
 from .services import async_setup_services, async_unload_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,24 +23,41 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate configuration without contacting batteries or changing registries."""
+    return await async_migrate(hass, entry)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Marstek Local API from a config entry."""
     hass.data.setdefault(DOMAIN, {})
+
+    # Newly created version-2 entries still arrive in the legacy flow format.
+    if not entry.data.get(MIGRATION_KEY) and not await async_migrate(hass, entry):
+        return False
+    devices = battery_data(entry)
+    migration = entry.data[MIGRATION_KEY]
 
     # Get scan interval from options (Design Doc §297-302)
     scan_interval = entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
 
     # Check if this is a multi-device or single-device entry
-    if "devices" in entry.data:
+    if "devices" in entry.data or not devices:
         # Multi-device mode
-        _LOGGER.info("Setting up multi-device entry with %d devices", len(entry.data["devices"]))
+        _LOGGER.info("Setting up multi-device entry with %d devices", len(devices))
 
         # Create multi-device coordinator
         coordinator = MarstekMultiDeviceCoordinator(
             hass,
-            devices=entry.data["devices"],
+            devices=devices,
             scan_interval=scan_interval,
             config_entry=entry,
+            system_id=migration["system_id"],
+            aggregate_history_safe=(
+                migration["history_safe"]
+                and sorted(d.get("ble_mac") or d.get("wifi_mac") for d in devices)
+                == migration["members"]
+            ),
         )
 
         try:
@@ -56,11 +74,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Create API client
         # Bind to same port as device (required by Marstek protocol)
         # Use reuse_port to allow multiple instances
+        device = devices[0]
         api = MarstekUDPClient(
             hass,
-            host=entry.data[CONF_HOST],
-            port=entry.data[CONF_PORT],  # Bind to device port (with reuse_port)
-            remote_port=entry.data[CONF_PORT],  # Send to device port
+            host=device[CONF_HOST],
+            port=device[CONF_PORT],
+            remote_port=device[CONF_PORT],
         )
 
         # Connect to device
@@ -74,12 +93,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = MarstekDataUpdateCoordinator(
             hass,
             api,
-            device_name=entry.data.get("device", "Marstek Device"),
-            firmware_version=entry.data.get("firmware", 0),
-            device_model=entry.data.get("device", ""),
-            scan_interval=scan_interval,
+            device_name=device.get("device", "Marstek Device"),
+            firmware_version=device.get("firmware", 0),
+            device_model=device.get("device", ""),
+            scan_interval=device.get("scan_interval", scan_interval),
             config_entry=entry,
+            device_mac=device.get("ble_mac") or device.get("wifi_mac"),
         )
+        coordinator.device_data = device
 
         # Fetch initial data
         await coordinator.async_config_entry_first_refresh()

@@ -1,0 +1,276 @@
+"""Versioned migration against Home Assistant's actual config and registries."""
+
+import asyncio
+from types import MappingProxyType
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from homeassistant.config_entries import (
+    ConfigEntries, ConfigEntry, ConfigEntryState, ConfigSubentry, current_entry,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
+
+from custom_components.marstek_local_api import async_migrate_entry
+from custom_components.marstek_local_api import coordinator as coordinator_module
+from custom_components.marstek_local_api import sensor as sensor_module
+from custom_components.marstek_local_api.config_flow import OptionsFlow
+from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
+from custom_components.marstek_local_api.migration import MIGRATION_KEY, battery_data
+
+
+def device(mac, host):
+    return {
+        "ble_mac": mac, "wifi_mac": None, "host": host, "port": 30000,
+        "device": "VenusC", "firmware": 1,
+    }
+
+
+class MigrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hass = HomeAssistant(".")
+        frame.async_setup(self.hass)
+        self.hass.config_entries = ConfigEntries(self.hass, {})
+        self.hass.config_entries._initialized.set()
+        dr.async_setup(self.hass)
+        self.devices = dr.async_get(self.hass)
+        self.entities = er.async_get(self.hass)
+        await asyncio.wait_for(self.devices.async_load(load_empty=True), 5)
+        await asyncio.wait_for(self.entities.async_load(load_empty=True), 5)
+        self.patches = [
+            patch.object(self.devices, "async_schedule_save"),
+            patch.object(self.entities, "async_schedule_save"),
+            patch.object(self.hass.config_entries, "_async_schedule_save"),
+        ]
+        for item in self.patches:
+            item.start()
+        await self.hass.async_start()
+
+    async def asyncTearDown(self):
+        for item in reversed(self.patches):
+            item.stop()
+        await self.hass.async_stop()
+
+    def make_entry(self, data, entry_id="test"):
+        entry = ConfigEntry(
+            domain=DOMAIN, title="Marstek", data=data, source="user",
+            entry_id=entry_id, version=1, minor_version=1, unique_id=None,
+            options={"scan_interval": 180, "other": "keep"},
+            discovery_keys=MappingProxyType({}), subentries_data=(),
+        )
+        self.hass.config_entries._entries[entry.entry_id] = entry
+        return entry
+
+    def register(self, entry, identifier, unique_id):
+        device_entry = self.devices.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, identifier)}
+        )
+        entity = self.entities.async_get_or_create(
+            "sensor", DOMAIN, unique_id, suggested_object_id="existing_sensor",
+            config_entry=entry, device_id=device_entry.id,
+        )
+        return device_entry, entity
+
+    async def test_single_offline_migration_is_idempotent_and_preserves_registry(self):
+        original = device("AA:BB:CC:DD:EE:01", "offline")
+        entry = self.make_entry(original)
+        registered_device, entity = self.register(
+            entry, original["ble_mac"], original["ble_mac"] + "_battery_soc"
+        )
+        with patch(
+            "custom_components.marstek_local_api.api.MarstekUDPClient.connect",
+            side_effect=AssertionError("migration must not contact hardware"),
+        ):
+            self.assertTrue(await async_migrate_entry(self.hass, entry))
+            first = tuple(entry.subentries)
+            self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.version, 2)
+        self.assertEqual(tuple(entry.subentries), first)
+        self.assertEqual(battery_data(entry), [original])
+        self.assertEqual(dict(entry.options), {"scan_interval": 180, "other": "keep"})
+        self.assertEqual(self.devices.async_get(registered_device.id), registered_device)
+        self.assertEqual(self.entities.async_get(entity.entity_id), entity)
+        self.assertIsNone(self.entities.async_get(entity.entity_id).config_subentry_id)
+
+    async def test_multi_preserves_legacy_system_identity_and_records(self):
+        first, second = device("A", "offline1"), device("B", "offline2")
+        entry = self.make_entry({"devices": [first, second]})
+        system, aggregate = self.register(
+            entry, "system_A_B", "A_B_system_total_grid_import"
+        )
+        physical, sensor = self.register(entry, "A", "A_battery_soc")
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.data[MIGRATION_KEY]["system_id"], "A_B")
+        self.assertTrue(entry.data[MIGRATION_KEY]["history_safe"])
+        self.assertEqual(battery_data(entry), [first, second])
+        self.assertEqual(self.devices.async_get(system.id), system)
+        self.assertEqual(self.entities.async_get(aggregate.entity_id), aggregate)
+        self.assertEqual(self.devices.async_get(physical.id), physical)
+        self.assertEqual(self.entities.async_get(sensor.entity_id), sensor)
+
+    async def test_partial_legacy_identity_is_preserved_but_energy_is_blocked(self):
+        entry = self.make_entry({"devices": [device("A", "one"), device("B", "two")]})
+        self.register(entry, "system_A", "A_system_total_grid_import")
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.data[MIGRATION_KEY]["system_id"], "A")
+        self.assertFalse(entry.data[MIGRATION_KEY]["history_safe"])
+
+    async def test_missing_first_start_uses_all_configured_ids(self):
+        entry = self.make_entry({"devices": [device("A", "offline"), device("B", "offline2")]})
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.data[MIGRATION_KEY]["system_id"], "A_B")
+        self.assertTrue(entry.data[MIGRATION_KEY]["history_safe"])
+
+    async def test_interrupted_migration_resumes_without_duplicating_subentries(self):
+        first, second = device("A", "one"), device("B", "two")
+        entry = self.make_entry({"devices": [first, second]})
+        subentry = ConfigSubentry(
+            data=MappingProxyType(first), subentry_type="battery",
+            title="A", unique_id="A",
+        )
+        self.hass.config_entries.async_add_subentry(entry, subentry)
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertIn(subentry.subentry_id, entry.subentries)
+        self.assertEqual(len(entry.subentries), 2)
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(len(entry.subentries), 2)
+
+    async def test_multiple_historical_identities_do_not_guess_or_modify(self):
+        data = {"devices": [device("A", "one"), device("B", "two")]}
+        entry = self.make_entry(data)
+        self.register(entry, "system_A", "A_system_total_grid_import")
+        self.register(entry, "system_A_B", "A_B_system_total_grid_import")
+        self.assertFalse(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.version, 1)
+        self.assertEqual(dict(entry.data), data)
+        self.assertFalse(entry.subentries)
+
+    async def test_cross_system_duplicate_stops_before_writing(self):
+        entry = self.make_entry({"devices": [device("A", "one"), device("B", "two")]})
+        self.make_entry(device("b", "other"), "other")
+        self.assertFalse(await async_migrate_entry(self.hass, entry))
+        self.assertEqual(entry.version, 1)
+        self.assertFalse(entry.subentries)
+
+    async def test_runtime_reads_subentries_and_native_removal_preserves_registry(self):
+        from custom_components import marstek_local_api as integration
+
+        entry = self.make_entry({"devices": [device("A", "one"), device("B", "two")]})
+        system, aggregate = self.register(
+            entry, "system_A_B", "A_B_system_total_grid_import"
+        )
+        physical, sensor = self.register(entry, "B", "B_battery_soc")
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        entry._async_set_state(self.hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
+        token = current_entry.set(entry)
+
+        class FakeAPI:
+            def __init__(self, hass, host, port, remote_port):
+                self.host = host
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        async def poll(child):
+            return {"es": {"bat_power": 1, "total_grid_input_energy": 10}}
+
+        try:
+            with (
+                patch.object(coordinator_module, "MarstekUDPClient", FakeAPI),
+                patch.object(coordinator_module.random, "uniform", return_value=0),
+                patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
+                patch.object(integration, "async_setup_services", new=AsyncMock()),
+                patch.object(integration, "async_unload_services", new=AsyncMock()),
+                patch.object(integration, "async_reload_entry", new=AsyncMock()) as reload_entry,
+                patch.object(self.hass.config_entries, "async_forward_entry_setups", new=AsyncMock()),
+                patch.object(self.hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)),
+            ):
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual(parent.system_id, "A_B")
+                self.assertTrue(parent.aggregate_history_safe)
+                entities = []
+                await sensor_module.async_setup_entry(self.hass, entry, entities.extend)
+                self.assertIn(aggregate.unique_id, {item.unique_id for item in entities})
+                self.assertIn(sensor.unique_id, {item.unique_id for item in entities})
+                target = next(s for s in entry.subentries.values() if s.unique_id == "B")
+                self.hass.config_entries.async_remove_subentry(entry, target.subentry_id)
+                await self.hass.async_block_till_done()
+                reload_entry.assert_awaited()
+                self.assertEqual(self.devices.async_get(physical.id), physical)
+                self.assertEqual(self.entities.async_get(sensor.entity_id), sensor)
+                self.assertEqual(self.devices.async_get(system.id), system)
+                self.assertEqual(self.entities.async_get(aggregate.entity_id), aggregate)
+                self.assertTrue(await async_migrate_entry(self.hass, entry))
+                self.assertEqual(len(entry.subentries), 1)
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual(parent.get_device_macs(), ["A"])
+                self.assertEqual(parent.system_id, "A_B")
+                self.assertFalse(parent.aggregate_history_safe)
+                self.assertIsNone(parent._sum_energy_counter("total_grid_input_energy"))
+                entities.clear()
+                await sensor_module.async_setup_entry(self.hass, entry, entities.extend)
+                self.assertIn(aggregate.unique_id, {item.unique_id for item in entities})
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+        finally:
+            current_entry.reset(token)
+
+    async def test_single_runtime_and_options_use_migrated_configuration(self):
+        from custom_components import marstek_local_api as integration
+
+        entry = self.make_entry(device("A", "old"))
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        subentry = next(iter(entry.subentries.values()))
+        self.hass.config_entries.async_update_subentry(
+            entry, subentry,
+            data={**subentry.data, "host": "new", "port": 30001, "scan_interval": 45},
+        )
+        options = OptionsFlow(entry)
+        options.hass = self.hass
+        options.handler = entry.entry_id
+        result = await options.async_step_scan_interval({"scan_interval": 90})
+        self.assertEqual(result["data"], {"scan_interval": 90, "other": "keep"})
+        self.assertEqual(
+            (await options.async_step_add_device())["reason"], "membership_locked"
+        )
+        entry._async_set_state(self.hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
+        token = current_entry.set(entry)
+
+        class FakeAPI:
+            def __init__(self, hass, host, port, remote_port):
+                self.host, self.port, self.remote_port = host, port, remote_port
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        async def poll(child):
+            return {"es": {"bat_power": 1}}
+
+        try:
+            with (
+                patch.object(integration, "MarstekUDPClient", FakeAPI),
+                patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
+                patch.object(integration, "async_setup_services", new=AsyncMock()),
+                patch.object(integration, "async_unload_services", new=AsyncMock()),
+                patch.object(self.hass.config_entries, "async_forward_entry_setups", new=AsyncMock()),
+                patch.object(self.hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)),
+            ):
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                child = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual((child.api.host, child.api.port, child.api.remote_port), ("new", 30001, 30001))
+                self.assertEqual(child.update_interval.total_seconds(), 45)
+                entities = []
+                await sensor_module.async_setup_entry(self.hass, entry, entities.extend)
+                self.assertIn("A_battery_soc", {item.unique_id for item in entities})
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+        finally:
+            current_entry.reset(token)
+

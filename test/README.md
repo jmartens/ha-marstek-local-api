@@ -55,6 +55,15 @@ Core then clears the associated device and entity records. Parent-owned
 records are not cleared by subentry removal. Removing the parent entry is a
 different operation and may remove its registry records.
 
+`test_ha_migration.py` tests the real config-entry and registry APIs with
+mocked communications: offline single/multi migration, interrupted migration,
+ambiguous or conflicting identities, preserved IDs and options, runtime setup,
+and registry-safe native deletion followed by reload.
+
+```bash
+python -m unittest -v test.test_ha_migration
+```
+
 ### Standalone stub tests
 
 `test_per_device_polling.py` uses the standalone tool's Home Assistant stubs;

@@ -16,6 +16,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import MarstekAPIError, MarstekUDPClient
 from .compatibility import CompatibilityMatrix
 from .const import (
+    BATTERY,
     COMMAND_MAX_ATTEMPTS,
     COMMAND_TIMEOUT,
     DEFAULT_SCAN_INTERVAL,
@@ -25,6 +26,7 @@ from .const import (
     UPDATE_INTERVAL_SLOW,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
+    MIGRATION_KEY,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,12 +41,16 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         devices: list[dict[str, Any]],
         scan_interval: int = DEFAULT_SCAN_INTERVAL,
         config_entry: ConfigEntry | None = None,
+        system_id: str | None = None,
+        aggregate_history_safe: bool = True,
     ) -> None:
         """Initialize the multi-device coordinator."""
         self.devices = devices
         self.device_coordinators: dict[str, MarstekDataUpdateCoordinator] = {}
         self.update_count = 1
         self._config_entry = config_entry
+        self.system_id = system_id
+        self.aggregate_history_safe = aggregate_history_safe
         self._scan_interval = scan_interval
         self._device_unsubscribers = []
 
@@ -139,6 +145,8 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
 
     def _sum_energy_counter(self, counter: str) -> float | int | None:
         """Only report a total when every configured device has a fresh counter."""
+        if not self.aggregate_history_safe:
+            return None
         values = []
         seen = set()
         for device in self.devices:
@@ -365,6 +373,20 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
 
             # Update config entry data so DeviceInfo shows current firmware/model
             if self._config_entry:
+                if self._config_entry.data.get(MIGRATION_KEY):
+                    for subentry in self._config_entry.subentries.values():
+                        if subentry.subentry_type != BATTERY or subentry.unique_id != self._device_mac:
+                            continue
+                        new_data = dict(subentry.data)
+                        if firmware_changed:
+                            new_data["firmware"] = new_firmware
+                        if model_changed:
+                            new_data["device"] = new_model
+                        self.hass.config_entries.async_update_subentry(
+                            self._config_entry, subentry, data=new_data
+                        )
+                        break
+                    return
                 new_data = dict(self._config_entry.data)
 
                 # Handle both single-device and multi-device config entries

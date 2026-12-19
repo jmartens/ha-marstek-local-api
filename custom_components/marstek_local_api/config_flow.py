@@ -19,6 +19,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .api import MarstekAPIError, MarstekUDPClient
 from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .migration import MIGRATION_KEY, VERSION as CONFIG_VERSION, battery_data
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,10 +48,13 @@ def _device_conflicts(hass: HomeAssistant, candidate: dict[str, Any]) -> bool:
         candidate.get(CONF_PORT, DEFAULT_PORT),
     )
     for entry in hass.config_entries.async_entries(DOMAIN):
-        devices = list(entry.data.get("devices", []))
-        if CONF_HOST in entry.data:
-            devices.append(entry.data)
-        devices.extend(subentry.data for subentry in entry.subentries.values())
+        if entry.data.get(MIGRATION_KEY):
+            devices = battery_data(entry)
+        else:
+            devices = list(entry.data.get("devices", []))
+            if CONF_HOST in entry.data:
+                devices.append(entry.data)
+            devices.extend(subentry.data for subentry in entry.subentries.values())
         for device in devices:
             other_endpoint = (
                 str(device.get(CONF_HOST) or "").casefold(),
@@ -100,7 +104,14 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemera
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Marstek Local API."""
 
-    VERSION = 1
+    VERSION = CONFIG_VERSION
+
+    @classmethod
+    def async_get_supported_subentry_types(
+        cls, config_entry: ConfigEntry
+    ) -> dict[str, type[config_entries.ConfigSubentryFlow]]:
+        """Expose battery configuration without associating registry records."""
+        return {"battery": BatterySubentryFlow}
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -428,6 +439,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return OptionsFlow(config_entry)
 
 
+class BatterySubentryFlow(config_entries.ConfigSubentryFlow):
+    """Prevent membership changes until aggregate history can be migrated."""
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+        return self.async_abort(reason="membership_locked")
+
+
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Marstek Local API."""
 
@@ -466,7 +484,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             "scan_interval": "Adjust update interval",
         }
 
-        if self._devices:
+        if self._devices and not self.config_entry.data.get(MIGRATION_KEY):
             actions.update(
                 {
                     "rename_device": "Rename a device",
@@ -524,6 +542,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Rename an existing device in a multi-device configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -584,6 +604,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Remove a device from a multi-device configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -645,6 +667,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Discover and add a new device to the configuration."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 
@@ -741,6 +765,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Add a device via manual IP entry."""
+        if self.config_entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="membership_locked")
         if not self._devices:
             return self.async_abort(reason="unknown")
 

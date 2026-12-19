@@ -37,6 +37,17 @@
       "unknown": "Unknown error occurred during discovery"
     }
   },
+  "config_subentries": {
+    "battery": {
+      "entry_type": "Battery",
+      "initiate_flow": {
+        "user": "Add battery"
+      },
+      "abort": {
+        "membership_locked": "Adding batteries is unavailable until aggregate energy history can be migrated safely."
+      }
+    }
+  },
   "options": {
     "step": {
       "init": {
@@ -85,7 +96,8 @@
       }
     },
     "abort": {
-      "configuration_changed": "The configuration changed while this form was open. Start again."
+      "configuration_changed": "The configuration changed while this form was open. Start again.",
+      "membership_locked": "Battery configuration cannot be changed here after migration."
     },
     "error": {
       "invalid_name": "Provide a valid name",

@@ -596,7 +596,7 @@ async def async_setup_entry(
             and len(set(configured_macs)) == len(configured_macs)
             and set(configured_macs) == set(all_macs)
         ):
-            system_unique_id = "_".join(all_macs)
+            system_unique_id = coordinator.system_id or "_".join(all_macs)
             for description in AGGREGATE_SENSOR_TYPES:
                 entities.append(
                     MarstekAggregateSensor(
@@ -653,14 +653,15 @@ class MarstekSensor(CoordinatorEntity, SensorEntity):
         super().__init__(coordinator)
         self.entity_description = entity_description
         self._attr_has_entity_name = True
-        device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
+        device = getattr(coordinator, "device_data", entry.data)
+        device_mac = device.get("ble_mac") or device.get("wifi_mac")
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_mac)},
-            name=f"Marstek {entry.data['device']}",
+            name=f"Marstek {device['device']}",
             manufacturer="Marstek",
-            model=entry.data["device"],
-            sw_version=str(entry.data.get("firmware", "Unknown")),
+            model=device["device"],
+            sw_version=str(device.get("firmware", "Unknown")),
         )
 
     @property
