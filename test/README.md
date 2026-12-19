@@ -24,6 +24,16 @@ Standalone test tool that:
 
 ## Running Tests
 
+### Hardware-independent regression tests
+
+```bash
+python3 -m unittest discover -s test -p 'test_*regressions.py' -v
+python3 -m unittest discover -s test -p 'test_udp_concurrency.py' -v
+```
+
+These use Home Assistant stubs and mocked or loopback UDP endpoints; they do
+not validate Home Assistant integration or behavior on physical devices.
+
 ### Quick Test
 
 ```bash
