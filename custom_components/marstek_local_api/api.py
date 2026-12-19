@@ -7,6 +7,7 @@ import logging
 import random
 import socket
 import time
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Any
 
@@ -41,6 +42,21 @@ _shared_transports = {}
 _shared_protocols = {}
 _transport_refcounts = {}
 _clients_by_port = {}  # Map port -> list of clients
+_port_locks = {}  # Map port -> [lock, number of holders and waiters]
+
+
+@asynccontextmanager
+async def _locked_port(port: int):
+    """Serialize port operations, retaining the lock while tasks are waiting."""
+    entry = _port_locks.setdefault(port, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            del _port_locks[port]
 
 
 class MarstekUDPClient:
@@ -69,6 +85,11 @@ class MarstekUDPClient:
 
     async def connect(self) -> None:
         """Connect to the UDP socket."""
+        async with _locked_port(self.port):
+            await self._connect_locked()
+
+    async def _connect_locked(self) -> None:
+        """Connect while holding the port lock."""
         if self._connected and self.transport:
             _LOGGER.debug("Already connected on port %s", self.port)
             return
@@ -134,6 +155,11 @@ class MarstekUDPClient:
 
     async def disconnect(self) -> None:
         """Disconnect from the UDP socket."""
+        async with _locked_port(self.port):
+            self._disconnect_locked()
+
+    def _disconnect_locked(self) -> None:
+        """Disconnect while holding the port lock."""
         if not self._connected:
             return
 
@@ -219,9 +245,19 @@ class MarstekUDPClient:
         max_attempts: int | None = None,
     ) -> dict | None:
         """Send a command and wait for response."""
-        if not self._connected:
-            await self.connect()
+        async with _locked_port(self.port):
+            if not self._connected:
+                await self._connect_locked()
+            return await self._send_command_locked(method, params, timeout, max_attempts)
 
+    async def _send_command_locked(
+        self,
+        method: str,
+        params: dict | None,
+        timeout: int | None,
+        max_attempts: int | None,
+    ) -> dict | None:
+        """Send a command while holding the port lock."""
         if params is None:
             params = {"id": 0}
 
