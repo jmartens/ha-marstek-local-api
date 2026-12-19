@@ -13,7 +13,7 @@ from homeassistant.components import dhcp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
@@ -28,6 +28,39 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
     }
 )
+
+
+def _device_macs(device: dict[str, Any]) -> set[str]:
+    """Return comparable BLE and Wi-Fi identifiers without changing stored IDs."""
+    return {
+        str(mac).replace(":", "").replace("-", "").replace(".", "").casefold()
+        for key in ("ble_mac", "wifi_mac")
+        if (mac := device.get(key))
+    }
+
+
+def _device_conflicts(hass: HomeAssistant, candidate: dict[str, Any]) -> bool:
+    """Check all configured systems, not just a combined config-entry ID."""
+    macs = _device_macs(candidate)
+    endpoint = (
+        str(candidate.get(CONF_HOST) or "").casefold(),
+        candidate.get(CONF_PORT, DEFAULT_PORT),
+    )
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        devices = list(entry.data.get("devices", []))
+        if CONF_HOST in entry.data:
+            devices.append(entry.data)
+        devices.extend(subentry.data for subentry in entry.subentries.values())
+        for device in devices:
+            other_endpoint = (
+                str(device.get(CONF_HOST) or "").casefold(),
+                device.get(CONF_PORT, DEFAULT_PORT),
+            )
+            if macs & _device_macs(device) or (
+                endpoint[0] and endpoint == other_endpoint
+            ):
+                return True
+    return False
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemeral_port: bool = False) -> dict[str, Any]:
@@ -179,6 +212,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Check if user selected "All devices"
         if selected == "__all__":
+            candidates = [
+                {**d, CONF_HOST: d["ip"], CONF_PORT: DEFAULT_PORT}
+                for d in self._discovered_devices
+            ]
+            if any(not _device_macs(device) for device in candidates):
+                return self.async_abort(reason="cannot_identify")
+            for index, device in enumerate(candidates):
+                if _device_conflicts(self.hass, device) or any(
+                    _device_macs(device) & _device_macs(other)
+                    or (device[CONF_HOST], device[CONF_PORT])
+                    == (other[CONF_HOST], other[CONF_PORT])
+                    for other in candidates[:index]
+                ):
+                    return self.async_abort(reason="already_configured")
             # Create multi-device entry using combined BLE MACs for uniqueness
             all_ble_macs = sorted(
                 {
@@ -195,6 +242,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
 
+            if any(_device_conflicts(self.hass, device) for device in candidates):
+                return self.async_abort(reason="already_configured")
             return self.async_create_entry(
                 title=f"Marstek System ({len(self._discovered_devices)} batteries)",
                 data={
@@ -221,6 +270,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "device_not_found"
             return self.async_show_form(step_id="discovery", errors=errors)
 
+        if not _device_macs(device):
+            return self.async_abort(reason="cannot_identify")
+        if _device_conflicts(
+            self.hass, {**device, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+        ):
+            return self.async_abort(reason="already_configured")
+
         # Check if already configured
         unique_id = device.get("ble_mac")
         if not unique_id:
@@ -229,6 +285,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(unique_id)
             self._abort_if_unique_id_configured()
 
+        if _device_conflicts(
+            self.hass, {**device, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+        ):
+            return self.async_abort(reason="already_configured")
         # Create entry for single device
         return self.async_create_entry(
             title=f"{device['name']} ({device['ip']})",
@@ -251,6 +311,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 info = await validate_input(self.hass, user_input)
+                if not _device_macs(info):
+                    return self.async_abort(reason="cannot_identify")
+                if _device_conflicts(self.hass, {**info, **user_input}):
+                    return self.async_abort(reason="already_configured")
 
                 # Check if already configured
                 unique_id = info.get("ble_mac")
@@ -260,6 +324,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await self.async_set_unique_id(unique_id)
                     self._abort_if_unique_id_configured()
 
+                if _device_conflicts(self.hass, {**info, **user_input}):
+                    return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
                     title=info["title"],
                     data={
@@ -274,6 +340,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             except CannotConnect:
                 errors["base"] = "cannot_connect"
+            except AbortFlow:
+                raise
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
@@ -300,6 +368,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 use_ephemeral_port=True
             )
 
+            if not _device_macs(info):
+                return self.async_abort(reason="cannot_identify")
+            if _device_conflicts(
+                self.hass, {**info, CONF_HOST: host, CONF_PORT: DEFAULT_PORT}
+            ):
+                return self.async_abort(reason="already_configured")
+
             # Check if already configured
             unique_id = info.get("ble_mac")
             if not unique_id:
@@ -323,6 +398,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         except CannotConnect:
             return self.async_abort(reason="cannot_connect")
+        except AbortFlow:
+            raise
         except Exception:  # pylint: disable=broad-except
             _LOGGER.exception("Unexpected exception during DHCP discovery")
             return self.async_abort(reason="unknown")
@@ -333,6 +410,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Confirm discovery."""
         if user_input is not None:
             device_info = self.context["device_info"]
+            if _device_conflicts(self.hass, device_info):
+                return self.async_abort(reason="already_configured")
             return self.async_create_entry(
                 title=self.context["title_placeholders"]["name"],
                 data=device_info,
@@ -604,9 +683,28 @@ class OptionsFlow(config_entries.OptionsFlow):
             if not device:
                 errors["base"] = "device_not_found"
             else:
-                if (
-                    device.get("ble_mac") in existing_macs
-                    or device.get("wifi_mac") in existing_macs
+                try:
+                    info = await validate_input(
+                        self.hass, {CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
+                    )
+                except CannotConnect:
+                    errors["base"] = "cannot_connect"
+                    info = None
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Failed to validate discovered device")
+                    errors["base"] = "unknown"
+                    info = None
+                if self._configuration_changed():
+                    return self.async_abort(reason="configuration_changed")
+                if info is None:
+                    pass
+                elif not _device_macs({"ble_mac": info.get("ble_mac")}) or not (
+                    _device_macs({"ble_mac": info.get("ble_mac")})
+                    & _device_macs({"ble_mac": device.get("ble_mac")})
+                ):
+                    errors["base"] = "cannot_identify"
+                elif _device_conflicts(
+                    self.hass, {**info, CONF_HOST: device["ip"], CONF_PORT: DEFAULT_PORT}
                 ):
                     errors["base"] = "device_already_configured"
                 else:
@@ -615,10 +713,10 @@ class OptionsFlow(config_entries.OptionsFlow):
                         {
                             CONF_HOST: device["ip"],
                             CONF_PORT: DEFAULT_PORT,
-                            "wifi_mac": device.get("wifi_mac"),
-                            "ble_mac": device.get("ble_mac"),
-                            "device": device["name"],
-                            "firmware": device["firmware"],
+                            "wifi_mac": info.get("wifi_mac"),
+                            "ble_mac": info.get("ble_mac"),
+                            "device": info["device"],
+                            "firmware": info["firmware"],
                         }
                     )
                     new_data = {**self.config_entry.data, "devices": updated_devices}
@@ -659,13 +757,9 @@ class OptionsFlow(config_entries.OptionsFlow):
 
                 if self._configuration_changed():
                     return self.async_abort(reason="configuration_changed")
-                mac = info.get("ble_mac") or info.get("wifi_mac")
-                if any(
-                    mac
-                    and mac
-                    == (device.get("ble_mac") or device.get("wifi_mac"))
-                    for device in self._devices
-                ):
+                if not _device_macs(info):
+                    errors["base"] = "cannot_identify"
+                elif _device_conflicts(self.hass, {**info, **user_input}):
                     errors["base"] = "device_already_configured"
                 else:
                     updated_devices = list(self._devices)

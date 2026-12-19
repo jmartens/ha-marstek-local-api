@@ -32,6 +32,7 @@
     },
     "abort": {
       "already_configured": "Device is already configured",
+      "cannot_identify": "The device did not provide a usable identity",
       "cannot_connect": "Failed to connect to discovered device",
       "unknown": "Unknown error occurred during discovery"
     }
@@ -88,6 +89,7 @@
     },
     "error": {
       "invalid_name": "Provide a valid name",
+      "cannot_identify": "The device identity is missing or does not match discovery",
       "cannot_remove_last_device": "At least one device must remain configured",
       "device_already_configured": "This device is already configured",
       "device_not_found": "Selected device not found",

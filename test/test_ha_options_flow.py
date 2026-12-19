@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntries, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import frame
 
-from custom_components.marstek_local_api.config_flow import OptionsFlow
+from custom_components.marstek_local_api.config_flow import ConfigFlow, OptionsFlow
 from custom_components.marstek_local_api.const import DOMAIN
 
 
@@ -84,4 +84,79 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result["reason"], "configuration_changed")
         self.assertEqual(len(self.entry.data["devices"]), 1)
+
+    async def test_manual_add_rejects_identity_from_another_system(self):
+        other = ConfigEntry(
+            domain=DOMAIN,
+            title="Another system",
+            data={"host": "other", "port": 30000, "wifi_mac": "AA:BB:CC:DD:EE:FF"},
+            source="user",
+            entry_id="other-entry",
+            version=1,
+            minor_version=1,
+            unique_id=None,
+            options={},
+            discovery_keys=MappingProxyType({}),
+            subentries_data=(),
+        )
+        self.hass.config_entries._entries[other.entry_id] = other
+        async def validate(*args):
+            return {"ble_mac": "aa-bb-cc-dd-ee-ff", "wifi_mac": None}
+
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input", validate
+        ):
+            result = await self.flow.async_step_add_device_manual(
+                {"host": "different", "port": 30000}
+            )
+        self.assertEqual(result["errors"]["base"], "device_already_configured")
+        self.assertEqual(len(self.entry.data["devices"]), 1)
+
+    async def test_manual_add_requires_identity_and_unique_endpoint(self):
+        async def validate_missing(*args):
+            return {"ble_mac": None, "wifi_mac": None}
+
+        async def validate_new(*args):
+            return {"ble_mac": "new", "wifi_mac": None}
+
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input", validate_missing
+        ):
+            result = await self.flow.async_step_add_device_manual(
+                {"host": "new", "port": 30000}
+            )
+        self.assertEqual(result["errors"]["base"], "cannot_identify")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input", validate_new
+        ):
+            result = await self.flow.async_step_add_device_manual(
+                {"host": "HOST", "port": 30000}
+            )
+        self.assertEqual(result["errors"]["base"], "device_already_configured")
+
+    async def test_discovered_add_checks_identity_at_endpoint(self):
+        self.flow._discovered_devices = [{
+            "mac": "two", "ble_mac": "two", "ip": "host2",
+            "name": "Venus", "firmware": 1,
+        }]
+
+        async def validate(*args):
+            return {"ble_mac": "different", "wifi_mac": None}
+
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input", validate
+        ):
+            result = await self.flow.async_step_add_device({"device": "two"})
+        self.assertEqual(result["errors"]["base"], "cannot_identify")
+        self.assertEqual(len(self.entry.data["devices"]), 1)
+
+    async def test_multi_discovery_rejects_partially_configured_system(self):
+        flow = ConfigFlow()
+        flow.hass = self.hass
+        flow._discovered_devices = [
+            {"ip": "host", "ble_mac": "one", "name": "A", "firmware": 1},
+            {"ip": "host2", "ble_mac": "two", "name": "B", "firmware": 1},
+        ]
+        result = await flow.async_step_discovery({"device": "__all__"})
+        self.assertEqual(result["reason"], "already_configured")
 
