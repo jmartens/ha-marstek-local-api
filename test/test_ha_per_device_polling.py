@@ -105,6 +105,34 @@ class PerDevicePollingHomeAssistantTests(unittest.IsolatedAsyncioTestCase):
     def device(mac, host, interval):
         return {"ble_mac": mac, "host": host, "port": 30000, "scan_interval": interval}
 
+    async def test_energy_totals_require_every_fresh_device_counter(self):
+        parent = self.make_parent([
+            self.device("one", "one", 60),
+            self.device("two", "two", 60),
+        ])
+        child_one = SimpleNamespace(
+            data={"es": {"total_grid_input_energy": 100}},
+            is_category_fresh=lambda category: True,
+        )
+        child_two = SimpleNamespace(
+            data={"es": {"total_grid_input_energy": 0}},
+            is_category_fresh=lambda category: True,
+        )
+        parent.device_coordinators["one"] = child_one
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        parent.device_coordinators["two"] = child_two
+        self.assertEqual(parent._calculate_aggregates()["total_grid_import"], 100)
+        child_two.data = {"es": {}}
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.data = {"es": {"total_grid_input_energy": float("nan")}}
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.data = {"es": {"total_grid_input_energy": 25}}
+        child_two.is_category_fresh = lambda category: False
+        self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
+        child_two.is_category_fresh = lambda category: True
+        self.assertEqual(parent._calculate_aggregates()["total_grid_import"], 125)
+        parent.device_coordinators.clear()
+
     async def test_real_independent_timers_refresh_and_aggregate_listener(self):
         parent = self.make_parent([
             self.device("fast", "fast", 0.05),

@@ -765,6 +765,5 @@ class MarstekAggregateSensor(CoordinatorEntity, SensorEntity):
         """Return if entity is available - keep sensors available if we have data."""
         if self.entity_description.available_fn:
             return self.entity_description.available_fn(self.coordinator.data)
-        # Keep entity available if we have any aggregate data (prevents "unknown" on transient failures)
-        aggregates = self.coordinator.data.get("aggregates", {})
-        return aggregates is not None and len(aggregates) > 0
+        data = self.coordinator.data or {}
+        return bool(data.get("aggregates")) and self.native_value is not None

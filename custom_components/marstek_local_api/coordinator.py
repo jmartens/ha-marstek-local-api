@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import logging
+import math
 import random
 import time
 from typing import Any
@@ -136,6 +137,28 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             return self.device_coordinators[mac].data or {}
         return {}
 
+    def _sum_energy_counter(self, counter: str) -> float | int | None:
+        """Only report a total when every configured device has a fresh counter."""
+        values = []
+        seen = set()
+        for device in self.devices:
+            mac = device.get("ble_mac") or device.get("wifi_mac")
+            if not mac or mac in seen:
+                return None
+            seen.add(mac)
+            coordinator = self.device_coordinators.get(mac)
+            if (
+                coordinator is None
+                or not coordinator.is_category_fresh("es")
+                or not coordinator.data
+            ):
+                return None
+            value = coordinator.data.get("es", {}).get(counter)
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                return None
+            values.append(value)
+        return sum(values) if values else None
+
     def _calculate_aggregates(self) -> dict[str, Any]:
         """Calculate aggregate values across all devices."""
         aggregates = {}
@@ -222,22 +245,10 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             aggregates["combined_state"] = "idle"
 
         # Energy aggregates
-        aggregates["total_pv_energy"] = sum(
-            d.get("es", {}).get("total_pv_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_grid_import"] = sum(
-            d.get("es", {}).get("total_grid_input_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_grid_export"] = sum(
-            d.get("es", {}).get("total_grid_output_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_load_energy"] = sum(
-            d.get("es", {}).get("total_load_energy", 0) or 0
-            for d in all_device_data
-        )
+        aggregates["total_pv_energy"] = self._sum_energy_counter("total_pv_energy")
+        aggregates["total_grid_import"] = self._sum_energy_counter("total_grid_input_energy")
+        aggregates["total_grid_export"] = self._sum_energy_counter("total_grid_output_energy")
+        aggregates["total_load_energy"] = self._sum_energy_counter("total_load_energy")
         aggregates["total_solar_power"] = sum(
             d.get("es", {}).get("pv_power", 0) or 0
             for d in all_device_data
