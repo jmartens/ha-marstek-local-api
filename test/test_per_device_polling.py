@@ -10,7 +10,7 @@ import test_tool
 class StubCoordinator:
     """Model the coordinator listener and timer contract with a virtual clock."""
 
-    def __init__(self, hass, logger, name, update_interval):
+    def __init__(self, hass, logger, name, update_interval, config_entry=None):
         self.hass = hass
         self.update_interval = update_interval
         self.data = None

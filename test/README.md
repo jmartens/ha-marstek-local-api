@@ -24,6 +24,27 @@ Standalone test tool that:
 
 ## Running Tests
 
+### Home Assistant coordinator tests
+
+`test_ha_per_device_polling.py` runs against the installed Home Assistant Core
+coordinator classes. It mocks UDP device communication and verifies independent
+poll schedules, aggregate listeners, and config-entry unload cleanup. Run it
+with a Python environment containing Home Assistant Core:
+
+```bash
+python -m unittest -v test.test_ha_per_device_polling
+```
+
+### Standalone stub tests
+
+`test_per_device_polling.py` uses the standalone tool's Home Assistant stubs;
+it does not validate Home Assistant's real timer or listener behavior. Run it
+from the `test` directory:
+
+```bash
+python -m unittest -v test_per_device_polling
+```
+
 ### Quick Test
 
 ```bash
