@@ -45,6 +45,23 @@ from the `test` directory:
 python -m unittest -v test_per_device_polling
 ```
 
+### Hardware-independent regression tests
+
+```bash
+python3 -m unittest discover -s test -p 'test_*regressions.py' -v
+python3 -m unittest discover -s test -p 'test_udp_concurrency.py' -v
+```
+
+These use Home Assistant stubs and mocked or loopback UDP endpoints; they do
+not validate Home Assistant integration or behavior on physical devices.
+
+With Home Assistant Core 2026.11.3 and the integration's DHCP dependencies
+installed, run the real coordinator and loopback UDP test separately:
+
+```bash
+python3 -m unittest discover -s test -p 'test_ha_venus_udp.py' -v
+```
+
 ### Quick Test
 
 ```bash
