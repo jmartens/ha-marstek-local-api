@@ -55,3 +55,33 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"], dict(self.entry.options))
         self.assertEqual(self.entry.data["devices"][0]["device"], "Roof")
 
+    async def test_stale_rename_does_not_overwrite_new_device(self):
+        devices = [
+            *self.entry.data["devices"],
+            {"ble_mac": "two", "host": "host2", "port": 30000},
+        ]
+        self.hass.config_entries.async_update_entry(
+            self.entry, data={"devices": devices}
+        )
+        result = await self.flow.async_step_rename_device(
+            {"device": 0, "name": "Roof"}
+        )
+        self.assertEqual(result["reason"], "configuration_changed")
+        self.assertEqual(self.entry.data["devices"], devices)
+
+    async def test_change_during_validation_does_not_overwrite(self):
+        async def validate(*args):
+            self.hass.config_entries.async_update_entry(
+                self.entry, options={"scan_interval": 180, "other_option": "keep"}
+            )
+            return {"ble_mac": "two", "wifi_mac": None}
+
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input", validate
+        ):
+            result = await self.flow.async_step_add_device_manual(
+                {"host": "host2", "port": 30000}
+            )
+        self.assertEqual(result["reason"], "configuration_changed")
+        self.assertEqual(len(self.entry.data["devices"]), 1)
+

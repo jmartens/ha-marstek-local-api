@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import logging
 from typing import Any
 
@@ -353,8 +354,30 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialise the options flow."""
-        self._devices: list[dict[str, Any]] = list(config_entry.data.get("devices", []))
+        self._data_snapshot = deepcopy(dict(config_entry.data))
+        self._options_snapshot = deepcopy(dict(config_entry.options))
+        self._subentry_snapshot = self._snapshot_subentries(config_entry)
+        self._devices: list[dict[str, Any]] = deepcopy(config_entry.data.get("devices", []))
         self._discovered_devices: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _snapshot_subentries(entry: ConfigEntry) -> dict[str, tuple]:
+        return {
+            subentry_id: (
+                deepcopy(dict(subentry.data)),
+                subentry.title,
+                subentry.unique_id,
+            )
+            for subentry_id, subentry in entry.subentries.items()
+        }
+
+    def _configuration_changed(self) -> bool:
+        """Avoid overwriting another flow's changes with an old snapshot."""
+        return (
+            self.config_entry.data != self._data_snapshot
+            or self.config_entry.options != self._options_snapshot
+            or self._snapshot_subentries(self.config_entry) != self._subentry_snapshot
+        )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -398,6 +421,8 @@ class OptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Adjust polling interval."""
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             return self.async_create_entry(
                 title="", data={**self.config_entry.options, **user_input}
             )
@@ -431,6 +456,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         }
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             device_index = user_input["device"]
             new_name: str = user_input["name"].strip()
 
@@ -492,6 +519,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         }
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             if errors:
                 return self.async_show_form(
                     step_id="remove_device",
@@ -561,6 +590,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         discovered_options["manual"] = "Manual IP entry"
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             selection = user_input["device"]
 
             if selection == "manual":
@@ -618,12 +649,16 @@ class OptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            if self._configuration_changed():
+                return self.async_abort(reason="configuration_changed")
             try:
                 info = await validate_input(
                     self.hass,
                     user_input,
                 )
 
+                if self._configuration_changed():
+                    return self.async_abort(reason="configuration_changed")
                 mac = info.get("ble_mac") or info.get("wifi_mac")
                 if any(
                     mac

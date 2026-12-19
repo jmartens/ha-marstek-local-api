@@ -83,6 +83,9 @@
         }
       }
     },
+    "abort": {
+      "configuration_changed": "The configuration changed while this form was open. Start again."
+    },
     "error": {
       "invalid_name": "Provide a valid name",
       "cannot_remove_last_device": "At least one device must remain configured",
