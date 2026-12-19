@@ -817,4 +817,3 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.hass.states.get(registered_entity.entity_id).state, "55")
             self.assertEqual(self.devices.async_get(registered_device.id).config_entry_id, entry.entry_id)
             self.assertTrue(await self.hass.config_entries.async_unload(entry.entry_id))
-

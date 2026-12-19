@@ -159,4 +159,3 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
         ]
         result = await flow.async_step_discovery({"device": "__all__"})
         self.assertEqual(result["reason"], "already_configured")
-

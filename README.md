@@ -83,8 +83,8 @@ those records.
 
 The legacy system identifier is frozen at migration. If multiple historical
 system identities exist, migration stops rather than guessing. If an old system
-identity does not match all configured batteries, or native deletion changes
-membership differs from its original set, aggregate lifetime energy counters are
+identity does not match all configured batteries, or membership differs from
+its original set, aggregate lifetime energy counters are
 unavailable to avoid writing incompatible totals into existing history. They
 resume only if the original set returns and its historical identity was safe.
 Other aggregate measurements reflect the current membership when all of its
