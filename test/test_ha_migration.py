@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -362,6 +362,86 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await integration.async_unload_entry(self.hass, entry))
         finally:
             current_entry.reset(token)
+
+    async def test_dhcp_updates_migrated_battery_address_and_preserves_settings(self):
+        original = {
+            **device("AA:BB:CC:DD:EE:01", "old"),
+            "wifi_mac": "AA:BB:CC:DD:EE:02",
+            "port": 30001,
+            "scan_interval": 45,
+        }
+        entry = self.make_entry(original)
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        subentry = next(iter(entry.subentries.values()))
+        listener = AsyncMock()
+        entry.add_update_listener(listener)
+        flow = ConfigFlow()
+        flow.hass = self.hass
+        flow.context = {"source": "dhcp"}
+        discovered = SimpleNamespace(ip="new", macaddress="AABBCCDDEE02")
+        info = {
+            "ble_mac": original["ble_mac"], "wifi_mac": original["wifi_mac"],
+            "device": "VenusC", "firmware": 1, "title": "VenusC",
+        }
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value=info),
+        ) as validate:
+            result = await flow.async_step_dhcp(discovered)
+        await self.hass.async_block_till_done()
+        self.assertEqual(result["reason"], "already_configured")
+        self.assertEqual(dict(subentry.data), {**original, "host": "new"})
+        validate.assert_awaited_once_with(
+            self.hass, {"host": "new", "port": 30001}, use_ephemeral_port=True
+        )
+        listener.assert_awaited_once_with(self.hass, entry)
+
+    async def test_dhcp_does_not_update_address_to_conflicting_endpoint(self):
+        first = {
+            **device("AA:BB:CC:DD:EE:01", "old"),
+            "wifi_mac": "AA:BB:CC:DD:EE:02",
+        }
+        entry = self.make_entry({"devices": [first, device("AA:BB:CC:DD:EE:03", "new")]})
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        subentry = next(s for s in entry.subentries.values() if s.unique_id == first["ble_mac"])
+        flow = ConfigFlow()
+        flow.hass = self.hass
+        flow.context = {"source": "dhcp"}
+        info = {"ble_mac": first["ble_mac"], "wifi_mac": first["wifi_mac"]}
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value=info),
+        ):
+            result = await flow.async_step_dhcp(
+                SimpleNamespace(ip="new", macaddress="AABBCCDDEE02")
+            )
+        self.assertEqual(result["reason"], "already_configured")
+        self.assertEqual(subentry.data["host"], "old")
+
+    async def test_dhcp_rejects_battery_identity_mismatch(self):
+        original = {
+            **device("AA:BB:CC:DD:EE:01", "old"),
+            "wifi_mac": "AA:BB:CC:DD:EE:02",
+        }
+        entry = self.make_entry(original)
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        subentry = next(iter(entry.subentries.values()))
+        flow = ConfigFlow()
+        flow.hass = self.hass
+        flow.context = {"source": "dhcp"}
+        info = {
+            "ble_mac": "AA:BB:CC:DD:EE:03",
+            "wifi_mac": original["wifi_mac"],
+        }
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value=info),
+        ):
+            result = await flow.async_step_dhcp(
+                SimpleNamespace(ip="new", macaddress="AABBCCDDEE02")
+            )
+        self.assertEqual(result["reason"], "cannot_identify")
+        self.assertEqual(subentry.data["host"], "old")
 
     async def test_reconfigure_validates_identity_endpoint_and_interval(self):
         entry = self.make_entry(device("AA:BB:CC:DD:EE:FF", "old"))

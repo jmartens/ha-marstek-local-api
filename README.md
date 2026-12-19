@@ -48,6 +48,8 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
 Use **Configure battery** on a battery subentry to change its address, port, or
 individual polling interval (15–900 seconds). The battery must be reachable;
 its identity is checked before any changes are saved.
+DHCP-discovered address changes are applied to the matching battery after
+identity and endpoint checks; its port and polling interval are preserved.
 
 Use **Add battery** to add another reachable battery to a system. The address,
 port and reported MAC addresses are checked against all configured systems.

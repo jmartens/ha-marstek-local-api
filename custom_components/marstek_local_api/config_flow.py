@@ -441,16 +441,57 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Validate the device using ephemeral port to avoid conflicts
         try:
+            subentries = [
+                (entry, subentry)
+                for entry in self._async_current_entries()
+                if entry.data.get(MIGRATION_KEY)
+                for subentry in entry.subentries.values()
+                if subentry.subentry_type == "battery"
+            ]
+            advertised = [
+                (entry, subentry)
+                for entry, subentry in subentries
+                if _device_macs({"wifi_mac": mac}) & _device_macs(subentry.data)
+            ]
+            if len(advertised) > 1:
+                return self.async_abort(reason="already_configured")
+            port = advertised[0][1].data.get(CONF_PORT, DEFAULT_PORT) if advertised else DEFAULT_PORT
             info = await validate_input(
                 self.hass,
-                {CONF_HOST: host, CONF_PORT: DEFAULT_PORT},
+                {CONF_HOST: host, CONF_PORT: port},
                 use_ephemeral_port=True
             )
 
             if not _device_macs(info):
                 return self.async_abort(reason="cannot_identify")
+            matches = [
+                (entry, subentry)
+                for entry, subentry in subentries
+                if _device_macs(info) & _device_macs(subentry.data)
+            ]
+            if len(matches) > 1 or (advertised and matches != advertised):
+                return self.async_abort(reason="already_configured")
+            if matches:
+                entry, subentry = matches[0]
+                identity_key = "ble_mac" if subentry.data.get("ble_mac") else "wifi_mac"
+                if not (
+                    _device_macs({identity_key: subentry.data.get(identity_key)})
+                    & _device_macs({identity_key: info.get(identity_key)})
+                ):
+                    return self.async_abort(reason="cannot_identify")
+                updated = {**subentry.data, CONF_HOST: host}
+                if _device_conflicts(
+                    self.hass, updated, exclude_entry_id=entry.entry_id,
+                    exclude_subentry_id=subentry.subentry_id,
+                ):
+                    _LOGGER.warning("Ignoring DHCP address %s: endpoint already configured", host)
+                    return self.async_abort(reason="already_configured")
+                self.hass.config_entries.async_update_subentry(
+                    entry, subentry, data=updated
+                )
+                return self.async_abort(reason="already_configured")
             if _device_conflicts(
-                self.hass, {**info, CONF_HOST: host, CONF_PORT: DEFAULT_PORT}
+                self.hass, {**info, CONF_HOST: host, CONF_PORT: port}
             ):
                 return self.async_abort(reason="already_configured")
 
