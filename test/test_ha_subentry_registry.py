@@ -93,6 +93,36 @@ class SubentryRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.devices.async_get(device.id))
         self.assertIsNone(self.entities.async_get(entity.entity_id))
 
+    async def test_removing_subentry_preserves_parent_owned_registry_records(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        device = self.devices.async_get_or_create(
+            config_entry_id=self.entry.entry_id, identifiers={(DOMAIN, mac)}
+        )
+        entity = self.entities.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{mac}_power",
+            suggested_object_id="battery_power",
+            config_entry=self.entry,
+            device_id=device.id,
+        )
+        subentry = ConfigSubentry(
+            data=MappingProxyType({"ble_mac": mac}),
+            subentry_type="battery",
+            title="Battery",
+            unique_id=mac,
+        )
+        self.hass.config_entries.async_add_subentry(self.entry, subentry)
+
+        self.assertTrue(
+            self.hass.config_entries.async_remove_subentry(
+                self.entry, subentry.subentry_id
+            )
+        )
+        self.assertEqual(self.devices.async_get(device.id), device)
+        self.assertEqual(self.entities.async_get(entity.entity_id), entity)
+        self.assertIsNone(self.entities.async_get(entity.entity_id).config_subentry_id)
+
 
 if __name__ == "__main__":
     unittest.main()

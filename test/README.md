@@ -39,8 +39,9 @@ python -m unittest -v test.test_ha_per_device_polling
 
 `test_ha_subentry_registry.py` exercises the real Core registries without
 hardware or persistent storage. It checks that explicitly moving a device and
-re-registering an entity preserve their IDs, and that removing the subentry
-deletes both registry records:
+re-registering an entity preserve their IDs, but removing that subentry deletes
+both records. It also checks that records left associated only with the parent
+entry survive native subentry removal:
 
 ```bash
 python -m unittest -v test.test_ha_subentry_registry
@@ -48,10 +49,9 @@ python -m unittest -v test.test_ha_subentry_registry
 
 In Core 2026.11.3, the native subentry-delete websocket command calls
 `async_remove_subentry` directly, without an integration deletion hook.
-Core then clears the associated device and entity records. A battery migration
-must not be enabled until its native deletion experience and registry safety
-are resolved; do not assume that omitting an integration removal button disables
-the native command.
+Core then clears the associated device and entity records. Parent-owned
+records are not cleared by subentry removal. Removing the parent entry is a
+different operation and may remove its registry records.
 
 ### Standalone stub tests
 
