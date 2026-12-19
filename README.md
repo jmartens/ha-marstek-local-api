@@ -51,7 +51,8 @@ its identity is checked before any changes are saved.
 
 Adding batteries to an existing system is temporarily unavailable. The native
 subentry delete action remains available in Home Assistant; see the safety notes
-below before using it.
+below before using it. Deleted battery subentries cannot currently be re-added
+through this integration; restore a matching backup if they are removed.
 
 
 <img width="442" height="442" alt="afbeelding" src="https://github.com/user-attachments/assets/45001642-412e-4c85-aace-b495639959ff" />
