@@ -290,9 +290,12 @@ class MarstekUDPClient:
         def handler(message, addr):
             """Handle command response."""
             if message.get("id") == msg_id:
-                if self.host and addr[0] != self.host:
-                    _LOGGER.debug("Ignoring response from wrong host: %s (expected %s)", addr[0], self.host)
-                    return  # Wrong device
+                if self.host and (addr[0] != self.host or addr[1] != self.remote_port):
+                    _LOGGER.debug(
+                        "Ignoring response from wrong endpoint: %s:%s (expected %s:%s)",
+                        addr[0], addr[1], self.host, self.remote_port,
+                    )
+                    return
                 _LOGGER.debug("Matched response for %s from %s", method, addr)
                 response_data.clear()
                 response_data.update(message)

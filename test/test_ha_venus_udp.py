@@ -3,7 +3,6 @@
 import asyncio
 import json
 import socket
-from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from unittest import IsolatedAsyncioTestCase
 
@@ -49,8 +48,7 @@ class Device(asyncio.DatagramProtocol):
 
 class HomeAssistantUDPTests(IsolatedAsyncioTestCase):
     async def test_shared_port_serializes_coordinators_and_scales_data(self):
-        config_dir = self.enterContext(TemporaryDirectory())
-        hass = HomeAssistant(config_dir)
+        hass = HomeAssistant(".")
         self.addAsyncCleanup(hass.async_stop, force=True)
         frame.async_setup(hass)
         entry = config_entries.ConfigEntry(
