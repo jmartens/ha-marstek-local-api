@@ -584,19 +584,32 @@ async def async_setup_entry(
                         )
                     )
 
-        # Add aggregate/system sensors
-        # Create a synthetic unique ID for the system device
+        # A partial startup must not create a system identity for a subset of
+        # configured devices: it could attach that subset's unrelated history.
+        configured_macs = [
+            d.get("ble_mac") or d.get("wifi_mac") for d in coordinator.devices
+        ]
         all_macs = sorted(coordinator.get_device_macs())
-        system_unique_id = "_".join(all_macs)
-
-        for description in AGGREGATE_SENSOR_TYPES:
-            entities.append(
-                MarstekAggregateSensor(
-                    coordinator=coordinator,
-                    entity_description=description,
-                    system_unique_id=system_unique_id,
-                    device_count=len(all_macs),
+        if (
+            configured_macs
+            and all(configured_macs)
+            and len(set(configured_macs)) == len(configured_macs)
+            and set(configured_macs) == set(all_macs)
+        ):
+            system_unique_id = "_".join(all_macs)
+            for description in AGGREGATE_SENSOR_TYPES:
+                entities.append(
+                    MarstekAggregateSensor(
+                        coordinator=coordinator,
+                        entity_description=description,
+                        system_unique_id=system_unique_id,
+                        device_count=len(all_macs),
+                    )
                 )
+        else:
+            _LOGGER.warning(
+                "Not creating aggregate sensors: configured battery identities "
+                "are missing, duplicated, or failed to connect"
             )
 
     else:

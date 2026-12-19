@@ -14,6 +14,7 @@ from homeassistant.helpers import frame
 from custom_components.marstek_local_api import async_unload_entry
 from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 from custom_components.marstek_local_api import coordinator as coordinator_module
+from custom_components.marstek_local_api import sensor as sensor_module
 
 
 def make_config_entry(devices):
@@ -131,6 +132,33 @@ class PerDevicePollingHomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parent._calculate_aggregates()["total_grid_import"])
         child_two.is_category_fresh = lambda category: True
         self.assertEqual(parent._calculate_aggregates()["total_grid_import"], 125)
+        parent.device_coordinators.clear()
+
+    async def test_partial_startup_never_creates_subset_system_identity(self):
+        parent = self.make_parent([
+            self.device("one", "one", 60),
+            self.device("two", "two", 60),
+        ])
+        self.hass.data[DOMAIN] = {
+            self.entry.entry_id: {DATA_COORDINATOR: parent},
+        }
+        parent.device_coordinators["one"] = SimpleNamespace(device_model="VenusC")
+        entities = []
+        await sensor_module.async_setup_entry(self.hass, self.entry, entities.extend)
+        self.assertFalse(any(
+            isinstance(entity, sensor_module.MarstekAggregateSensor)
+            for entity in entities
+        ))
+
+        parent.device_coordinators["two"] = SimpleNamespace(device_model="VenusC")
+        entities.clear()
+        await sensor_module.async_setup_entry(self.hass, self.entry, entities.extend)
+        aggregates = [
+            entity for entity in entities
+            if isinstance(entity, sensor_module.MarstekAggregateSensor)
+        ]
+        self.assertTrue(aggregates)
+        self.assertTrue(all(entity.unique_id.startswith("one_two_") for entity in aggregates))
         parent.device_coordinators.clear()
 
     async def test_real_independent_timers_refresh_and_aggregate_listener(self):
