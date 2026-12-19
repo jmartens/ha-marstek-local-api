@@ -49,10 +49,10 @@ Use **Configure battery** on a battery subentry to change its address, port, or
 individual polling interval (15–900 seconds). The battery must be reachable;
 its identity is checked before any changes are saved.
 
-Adding batteries to an existing system is temporarily unavailable. The native
-subentry delete action remains available in Home Assistant; see the safety notes
-below before using it. Deleted battery subentries cannot currently be re-added
-through this integration; restore a matching backup if they are removed.
+Use **Add battery** to add another reachable battery to a system. The address,
+port and reported MAC addresses are checked against all configured systems.
+The native subentry delete action also remains available; see the safety notes
+below before changing membership.
 
 
 <img width="442" height="442" alt="afbeelding" src="https://github.com/user-attachments/assets/45001642-412e-4c85-aace-b495639959ff" />
@@ -84,11 +84,15 @@ those records.
 The legacy system identifier is frozen at migration. If multiple historical
 system identities exist, migration stops rather than guessing. If an old system
 identity does not match all configured batteries, or native deletion changes
-membership, aggregate energy counters are unavailable to avoid writing
-incompatible totals into existing history. Other aggregate measurements reflect
-the current membership when all of its batteries have fresh data. Contact the integration maintainers if
-migration reports ambiguous identities; do not delete registry records to
-force migration.
+membership differs from its original set, aggregate lifetime energy counters are
+unavailable to avoid writing incompatible totals into existing history. They
+resume only if the original set returns and its historical identity was safe.
+Other aggregate measurements reflect the current membership when all of its
+batteries have fresh data. A retained battery can be re-added to its original
+system when its reported registry identifier matches exactly. Re-adding it to
+another system or under a different identifier is rejected rather than silently
+splitting registry history. Contact the integration maintainers if migration
+reports ambiguous identities; do not delete registry records to force migration.
 
 Before upgrading or changing system membership, make a complete Home Assistant
 backup including configuration, registries, integration files, and recorder

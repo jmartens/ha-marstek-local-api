@@ -42,7 +42,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     scan_interval = entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
 
     # Check if this is a multi-device or single-device entry
-    if "devices" in entry.data or not devices:
+    if "devices" in entry.data or len(devices) != 1:
         # Multi-device mode
         _LOGGER.info("Setting up multi-device entry with %d devices", len(devices))
 
@@ -52,7 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             devices=devices,
             scan_interval=scan_interval,
             config_entry=entry,
-            system_id=migration["system_id"],
+            system_id=migration["system_id"] or f"entry_{entry.entry_id}",
             aggregate_history_safe=(
                 migration["history_safe"]
                 and sorted(d.get("ble_mac") or d.get("wifi_mac") for d in devices)

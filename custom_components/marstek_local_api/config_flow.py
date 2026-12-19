@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -16,6 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .api import MarstekAPIError, MarstekUDPClient
 from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
@@ -37,6 +39,15 @@ def _device_macs(device: dict[str, Any]) -> set[str]:
         str(mac).replace(":", "").replace("-", "").replace(".", "").casefold()
         for key in ("ble_mac", "wifi_mac")
         if (mac := device.get(key))
+    }
+
+
+def _valid_reported_mac(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    mac = value.replace(":", "").replace("-", "").replace(".", "").casefold()
+    return bool(re.fullmatch(r"[0-9a-f]{12}", mac)) and mac not in {
+        "000000000000", "ffffffffffff"
     }
 
 
@@ -78,6 +89,50 @@ def _device_conflicts(
             ):
                 return True
     return False
+
+
+def _historical_registry_conflict(
+    hass: HomeAssistant, entry: ConfigEntry, device: dict[str, Any]
+) -> str | None:
+    """Avoid splitting or silently changing the identity of a retained device."""
+    from .binary_sensor import BINARY_SENSOR_TYPES
+    from .sensor import PV_SENSOR_TYPES, SENSOR_TYPES
+
+    identities = _device_macs(device)
+    preferred = device.get("ble_mac") or device.get("wifi_mac")
+    suffixes = tuple(
+        "_" + description.key
+        for description in (*SENSOR_TYPES, *PV_SENSOR_TYPES, *BINARY_SENSOR_TYPES)
+    ) + ("_auto_mode_button", "_ai_mode_button", "_manual_mode_button")
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    for registered in devices.devices:
+        for domain, identifier in registered.identifiers:
+            if domain != DOMAIN or identifier.startswith("system_"):
+                continue
+            if not identities & _device_macs({"ble_mac": identifier}):
+                continue
+            if registered.config_entry_id != entry.entry_id:
+                return "registry_owned_elsewhere"
+            if identifier != preferred:
+                return "registry_identity_mismatch"
+    for existing_entry in hass.config_entries.async_entries(DOMAIN):
+        stored_ids = set()
+        for entity in er.async_entries_for_config_entry(entities, existing_entry.entry_id):
+            if entity.platform != DOMAIN:
+                continue
+            for suffix in suffixes:
+                if entity.unique_id.endswith(suffix):
+                    stored_ids.add(entity.unique_id.removesuffix(suffix))
+                    break
+        for stored_id in stored_ids:
+            if not identities & _device_macs({"ble_mac": stored_id}):
+                continue
+            if existing_entry.entry_id != entry.entry_id:
+                return "registry_owned_elsewhere"
+            if stored_id != preferred:
+                return "registry_identity_mismatch"
+    return None
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemeral_port: bool = False) -> dict[str, Any]:
@@ -453,13 +508,68 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class BatterySubentryFlow(config_entries.ConfigSubentryFlow):
-    """Reconfigure a battery without changing system membership."""
+    """Add and reconfigure batteries."""
 
     def __init__(self) -> None:
         self._original_data: dict[str, Any] | None = None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
-        return self.async_abort(reason="membership_locked")
+        """Validate a battery before adding it to the system."""
+        entry = self._get_entry()
+        if not entry.data.get(MIGRATION_KEY):
+            return self.async_abort(reason="entry_not_ready")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                info = await validate_input(self.hass, user_input)
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Failed to validate added battery")
+                errors["base"] = "cannot_connect"
+            else:
+                if self.hass.config_entries.async_get_entry(entry.entry_id) is not entry:
+                    return self.async_abort(reason="configuration_changed")
+                mac = info.get("ble_mac") or info.get("wifi_mac")
+                if not _valid_reported_mac(mac) or any(
+                    info.get(key) and not _valid_reported_mac(info[key])
+                    for key in ("ble_mac", "wifi_mac")
+                ):
+                    errors["base"] = "cannot_identify"
+                else:
+                    device = {
+                        **user_input,
+                        "ble_mac": info.get("ble_mac"),
+                        "wifi_mac": info.get("wifi_mac"),
+                        "device": info.get("device") or "Marstek Device",
+                        "firmware": info.get("firmware") or 0,
+                    }
+                    if _device_conflicts(self.hass, device):
+                        errors["base"] = "device_already_configured"
+                    elif conflict := _historical_registry_conflict(self.hass, entry, device):
+                        errors["base"] = conflict
+                    else:
+                        return self.async_create_entry(
+                            title=f"{device['device']} ({mac})",
+                            data=device,
+                            unique_id=mac,
+                        )
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST): vol.All(cv.string, str.strip, vol.Length(min=1)),
+                    vol.Required(CONF_PORT, default=DEFAULT_PORT):
+                        vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                    vol.Required(
+                        "scan_interval",
+                        default=entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=15, max=900)),
+                }
+            ),
+            errors=errors,
+        )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None

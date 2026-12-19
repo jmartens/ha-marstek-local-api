@@ -18,7 +18,7 @@ from custom_components.marstek_local_api import coordinator as coordinator_modul
 from custom_components.marstek_local_api import sensor as sensor_module
 from custom_components.marstek_local_api import services as services_module
 from custom_components.marstek_local_api.config_flow import (
-    BatterySubentryFlow, CannotConnect, OptionsFlow,
+    BatterySubentryFlow, CannotConnect, ConfigFlow, OptionsFlow,
 )
 from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 from custom_components.marstek_local_api.migration import MIGRATION_KEY, battery_data
@@ -82,6 +82,15 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         flow.handler = (entry.entry_id, "battery")
         flow.context = {"source": "reconfigure", "subentry_id": subentry.subentry_id}
         return flow
+
+    async def start_add(self, entry):
+        with patch(
+            "homeassistant.config_entries._async_get_flow_handler",
+            new=AsyncMock(return_value=ConfigFlow),
+        ):
+            return await self.hass.config_entries.subentries.async_init(
+                (entry.entry_id, "battery"), context={"source": "user"}
+            )
 
     async def test_single_offline_migration_is_idempotent_and_preserves_registry(self):
         original = device("AA:BB:CC:DD:EE:01", "offline")
@@ -242,6 +251,29 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                     parent.device_coordinators["B"].update_interval.total_seconds(), 45
                 )
                 reload_entry.reset_mock()
+                added_mac = "AA:BB:CC:DD:EE:03"
+                form = await self.start_add(entry)
+                with patch(
+                    "custom_components.marstek_local_api.config_flow.validate_input",
+                    new=AsyncMock(return_value={
+                        "ble_mac": added_mac, "wifi_mac": None,
+                        "device": "VenusC", "firmware": 1,
+                    }),
+                ):
+                    result = await self.hass.config_entries.subentries.async_configure(
+                        form["flow_id"], {"host": "three", "port": 30000, "scan_interval": 60}
+                    )
+                self.assertEqual(result["type"], "create_entry")
+                await self.hass.async_block_till_done()
+                reload_entry.assert_awaited()
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual(parent.system_id, "A_B")
+                self.assertFalse(parent.aggregate_history_safe)
+                self.assertIn(added_mac, parent.get_device_macs())
+                self.assertEqual(self.entities.async_get(aggregate.entity_id), aggregate)
+                reload_entry.reset_mock()
                 self.hass.config_entries.async_remove_subentry(entry, target.subentry_id)
                 await self.hass.async_block_till_done()
                 reload_entry.assert_awaited()
@@ -250,11 +282,11 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.devices.async_get(system.id), system)
                 self.assertEqual(self.entities.async_get(aggregate.entity_id), aggregate)
                 self.assertTrue(await async_migrate_entry(self.hass, entry))
-                self.assertEqual(len(entry.subentries), 1)
+                self.assertEqual(len(entry.subentries), 2)
                 self.assertTrue(await integration.async_unload_entry(self.hass, entry))
                 self.assertTrue(await integration.async_setup_entry(self.hass, entry))
                 parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
-                self.assertEqual(parent.get_device_macs(), ["A"])
+                self.assertEqual(parent.get_device_macs(), ["A", added_mac])
                 self.assertEqual(parent.system_id, "A_B")
                 self.assertFalse(parent.aggregate_history_safe)
                 self.assertIsNone(parent._sum_energy_counter("total_grid_input_energy"))
@@ -394,4 +426,175 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "configuration_changed")
         self.assertEqual(subentry.data["host"], "old")
         self.assertEqual(subentry.data["scan_interval"], 120)
+
+    async def test_add_to_single_transitions_to_multi_preserving_registry(self):
+        from custom_components import marstek_local_api as integration
+
+        first = "AA:BB:CC:DD:EE:01"
+        second = "AA:BB:CC:DD:EE:02"
+        entry = self.make_entry(device(first, "one"))
+        registered_device, registered_entity = self.register(
+            entry, first, first + "_battery_soc"
+        )
+        self.assertTrue(await async_migrate_entry(self.hass, entry))
+        form = await self.start_add(entry)
+        values = {"host": "two", "port": 30001, "scan_interval": 45}
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={
+                "ble_mac": second, "wifi_mac": None, "device": "VenusC", "firmware": 1,
+            }),
+        ) as validate:
+            result = await self.hass.config_entries.subentries.async_configure(
+                form["flow_id"], values
+            )
+        self.assertEqual(result["type"], "create_entry")
+        validate.assert_awaited_once_with(self.hass, values)
+        self.assertEqual(len(entry.subentries), 2)
+        self.assertEqual(entry.options["other"], "keep")
+        self.assertEqual(self.devices.async_get(registered_device.id), registered_device)
+        self.assertEqual(self.entities.async_get(registered_entity.entity_id), registered_entity)
+
+        class FakeAPI:
+            def __init__(self, hass, host, port, remote_port):
+                self.host = host
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        async def poll(child):
+            return {}
+
+        entry._async_set_state(self.hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
+        token = current_entry.set(entry)
+        try:
+            with (
+                patch.object(coordinator_module, "MarstekUDPClient", FakeAPI),
+                patch.object(coordinator_module.random, "uniform", return_value=0),
+                patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
+                patch.object(integration, "async_setup_services", new=AsyncMock()),
+                patch.object(integration, "async_unload_services", new=AsyncMock()),
+                patch.object(self.hass.config_entries, "async_forward_entry_setups", new=AsyncMock()),
+                patch.object(self.hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)),
+            ):
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual(set(parent.get_device_macs()), {first, second})
+                self.assertEqual(parent.system_id, "entry_test")
+                self.assertFalse(parent.aggregate_history_safe)
+                self.assertIsNone(parent._sum_energy_counter("total_grid_input_energy"))
+                entities = []
+                await sensor_module.async_setup_entry(self.hass, entry, entities.extend)
+                self.assertIn(registered_entity.unique_id, {item.unique_id for item in entities})
+                self.assertIn("entry_test_system_total_grid_import", {item.unique_id for item in entities})
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+        finally:
+            current_entry.reset(token)
+
+    async def test_add_rejects_bad_identity_duplicate_endpoint_and_offline(self):
+        entry = self.make_entry(device("AA:BB:CC:DD:EE:01", "one"))
+        await async_migrate_entry(self.hass, entry)
+        values = {"host": "one", "port": 30000, "scan_interval": 60}
+        form = await self.start_add(entry)
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({**values, "scan_interval": 14})
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({**values, "scan_interval": 901})
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": "bad", "wifi_mac": None}),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["errors"]["base"], "cannot_identify")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": "AA:BB:CC:DD:EE:02", "wifi_mac": None}),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["errors"]["base"], "device_already_configured")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(side_effect=CannotConnect),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["errors"]["base"], "cannot_connect")
+        self.assertEqual(len(entry.subentries), 1)
+
+    async def test_add_preserves_or_rejects_retained_registry_identity(self):
+        first = "AA:BB:CC:DD:EE:01"
+        second = "AA:BB:CC:DD:EE:02"
+        entry = self.make_entry({"devices": [device(first, "one"), device(second, "two")]})
+        other = self.make_entry(device("AA:BB:CC:DD:EE:03", "three"), "other")
+        await async_migrate_entry(self.hass, entry)
+        await async_migrate_entry(self.hass, other)
+        registered_device, registered_entity = self.register(entry, second, second + "_battery_soc")
+        subentry = next(item for item in entry.subentries.values() if item.unique_id == second)
+        self.hass.config_entries.async_remove_subentry(entry, subentry.subentry_id)
+        values = {"host": "two", "port": 30000, "scan_interval": 60}
+        form = await self.start_add(other)
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": second, "wifi_mac": None}),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["errors"]["base"], "registry_owned_elsewhere")
+        form = await self.start_add(entry)
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": second.lower(), "wifi_mac": None}),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["errors"]["base"], "registry_identity_mismatch")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": second, "wifi_mac": None}),
+        ):
+            result = await self.hass.config_entries.subentries.async_configure(form["flow_id"], values)
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(self.devices.async_get(registered_device.id), registered_device)
+        self.assertEqual(self.entities.async_get(registered_entity.entity_id), registered_entity)
+        reused_device, reused_entity = self.register(entry, second, second + "_battery_soc")
+        self.assertEqual(reused_device.id, registered_device.id)
+        self.assertEqual(reused_entity.entity_id, registered_entity.entity_id)
+        self.assertIsNone(reused_device.config_subentry_id)
+        self.assertIsNone(reused_entity.config_subentry_id)
+
+    async def test_simultaneous_additions_to_different_systems_do_not_duplicate(self):
+        first = self.make_entry(device("AA:BB:CC:DD:EE:01", "one"))
+        second = self.make_entry(device("AA:BB:CC:DD:EE:02", "two"), "other")
+        await async_migrate_entry(self.hass, first)
+        await async_migrate_entry(self.hass, second)
+        first_flow, second_flow = await self.start_add(first), await self.start_add(second)
+        arrived = 0
+        both_arrived = asyncio.Event()
+        release = asyncio.Event()
+
+        async def validate(*args):
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                both_arrived.set()
+            await release.wait()
+            return {"ble_mac": "AA:BB:CC:DD:EE:03", "wifi_mac": None}
+
+        values = {"host": "three", "port": 30000, "scan_interval": 60}
+        with patch("custom_components.marstek_local_api.config_flow.validate_input", validate):
+            tasks = [
+                asyncio.create_task(
+                    self.hass.config_entries.subentries.async_configure(flow["flow_id"], values)
+                )
+                for flow in (first_flow, second_flow)
+            ]
+            await asyncio.wait_for(both_arrived.wait(), 2)
+            release.set()
+            results = await asyncio.gather(*tasks)
+        self.assertEqual(sum(result["type"] == "create_entry" for result in results), 1)
+        self.assertEqual(
+            sum(result.get("errors", {}).get("base") == "device_already_configured" for result in results),
+            1,
+        )
+        self.assertEqual(len(first.subentries) + len(second.subentries), 3)
 

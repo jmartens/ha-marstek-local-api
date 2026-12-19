@@ -45,15 +45,27 @@
         "reconfigure": "Configure battery"
       },
       "abort": {
-        "membership_locked": "Adding batteries is unavailable until aggregate energy history can be migrated safely.",
+        "entry_not_ready": "The system must be migrated before adding batteries.",
         "configuration_changed": "The battery configuration changed while this form was open. Start again."
       },
       "error": {
         "cannot_connect": "Could not connect to the battery",
+        "cannot_identify": "The battery did not report valid MAC addresses",
         "identity_mismatch": "The device at this address is not the configured battery",
-        "device_already_configured": "This endpoint or battery is already configured"
+        "device_already_configured": "This endpoint or battery is already configured",
+        "registry_owned_elsewhere": "This battery has retained registry records in another system. Restore it there instead.",
+        "registry_identity_mismatch": "The reported identity differs from retained registry identifiers; adding it would lose the existing association."
       },
       "step": {
+        "user": {
+          "title": "Add battery",
+          "description": "The battery is contacted and its identity checked before it is added. Aggregate lifetime energy totals become unavailable when membership changes.",
+          "data": {
+            "host": "IP address",
+            "port": "Port",
+            "scan_interval": "Update interval (seconds)"
+          }
+        },
         "reconfigure": {
           "title": "Configure battery",
           "description": "The battery identity is checked before changes are saved.",
