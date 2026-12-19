@@ -83,8 +83,7 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             try:
                 await api.connect()
             except Exception as err:
-                _LOGGER.error("Failed to connect to device %s: %s", mac, err)
-                continue
+                _LOGGER.warning("Initial connection to device %s failed; polling will retry: %s", mac, err)
 
             # Create coordinator for this device
             coordinator = MarstekDataUpdateCoordinator(
@@ -169,108 +168,73 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
 
     def _calculate_aggregates(self) -> dict[str, Any]:
         """Calculate aggregate values across all devices."""
-        aggregates = {}
+        def values(category: str, field: str) -> list[float] | None:
+            result = []
+            seen = set()
+            for device in self.devices:
+                mac = device.get("ble_mac") or device.get("wifi_mac")
+                if not mac or mac in seen:
+                    return None
+                seen.add(mac)
+                child = self.device_coordinators.get(mac)
+                if not child or not child.data or not child.is_category_fresh(category):
+                    return None
+                value = child.data.get(category, {}).get(field)
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return None
+                result.append(value)
+            return result or None
 
-        # Collect data from all devices
-        all_device_data = []
-        for mac, coordinator in self.device_coordinators.items():
-            if coordinator.data:
-                all_device_data.append(coordinator.data)
+        def total(category: str, field: str) -> float | None:
+            items = values(category, field)
+            return sum(items) if items is not None else None
 
-        if not all_device_data:
-            return aggregates
-
-        # Power aggregates
-        total_power = sum(
-            d.get("es", {}).get("bat_power", 0) or 0
-            for d in all_device_data
+        power = values("es", "bat_power")
+        rated = values("battery", "rated_capacity")
+        soc = values("battery", "soc")
+        total_capacity = sum(rated) if rated is not None else None
+        average_soc = (
+            sum(s * capacity for s, capacity in zip(soc, rated)) / total_capacity
+            if soc is not None and rated is not None and total_capacity
+            else None
         )
-        aggregates["total_battery_power"] = total_power
-        aggregates["total_power_in"] = sum(
-            max(0, d.get("es", {}).get("bat_power", 0) or 0)
-            for d in all_device_data
-        )
-        aggregates["total_power_out"] = sum(
-            max(0, -(d.get("es", {}).get("bat_power", 0) or 0))
-            for d in all_device_data
-        )
+        state = None
+        if power is not None:
+            charging = [item > 0 for item in power]
+            discharging = [item < 0 for item in power]
+            if all(charging):
+                state = "charging"
+            elif all(discharging):
+                state = "discharging"
+            elif all(item == 0 for item in power):
+                state = "idle"
+            elif any(charging) and any(discharging):
+                state = "conflicting"
+            elif any(charging):
+                state = "partly_charging"
+            else:
+                state = "partly_discharging"
 
-        # Capacity aggregates
-        aggregates["total_rated_capacity"] = sum(
-            d.get("battery", {}).get("rated_capacity", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_remaining_capacity"] = sum(
-            d.get("battery", {}).get("bat_capacity", 0) or 0
-            for d in all_device_data
-        )
-
-        # Calculate weighted average SOC
-        total_capacity = aggregates["total_rated_capacity"]
-        if total_capacity > 0:
-            weighted_soc = sum(
-                (d.get("battery", {}).get("soc", 0) or 0) *
-                (d.get("battery", {}).get("rated_capacity", 0) or 0)
-                for d in all_device_data
-            )
-            aggregates["average_soc"] = weighted_soc / total_capacity
-        else:
-            aggregates["average_soc"] = None
-
-        # Available capacity
-        if total_capacity > 0 and aggregates["average_soc"] is not None:
-            aggregates["total_available_capacity"] = (
-                (100 - aggregates["average_soc"]) * total_capacity / 100
-            )
-        else:
-            aggregates["total_available_capacity"] = None
-
-        # Combined state
-        power_values = [
-            d.get("es", {}).get("bat_power", 0) or 0
-            for d in all_device_data
-        ]
-        charging_flags = [p > 0 for p in power_values]
-        discharging_flags = [p < 0 for p in power_values]
-        idle_flags = [p == 0 for p in power_values]
-
-        has_charging = any(charging_flags)
-        has_discharging = any(discharging_flags)
-
-        if has_charging and not has_discharging and all(charging_flags):
-            aggregates["combined_state"] = "charging"
-        elif has_discharging and not has_charging and all(discharging_flags):
-            aggregates["combined_state"] = "discharging"
-        elif all(idle_flags):
-            aggregates["combined_state"] = "idle"
-        elif has_charging and has_discharging:
-            aggregates["combined_state"] = "conflicting"
-        elif has_charging:
-            aggregates["combined_state"] = "partly_charging"
-        elif has_discharging:
-            aggregates["combined_state"] = "partly_discharging"
-        else:
-            aggregates["combined_state"] = "idle"
-
-        # Energy aggregates
-        aggregates["total_pv_energy"] = self._sum_energy_counter("total_pv_energy")
-        aggregates["total_grid_import"] = self._sum_energy_counter("total_grid_input_energy")
-        aggregates["total_grid_export"] = self._sum_energy_counter("total_grid_output_energy")
-        aggregates["total_load_energy"] = self._sum_energy_counter("total_load_energy")
-        aggregates["total_solar_power"] = sum(
-            d.get("es", {}).get("pv_power", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_grid_power"] = sum(
-            d.get("es", {}).get("ongrid_power", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_offgrid_power"] = sum(
-            d.get("es", {}).get("offgrid_power", 0) or 0
-            for d in all_device_data
-        )
-
-        return aggregates
+        return {
+            "total_battery_power": sum(power) if power is not None else None,
+            "total_power_in": sum(max(0, item) for item in power) if power is not None else None,
+            "total_power_out": sum(max(0, -item) for item in power) if power is not None else None,
+            "total_rated_capacity": total_capacity,
+            "total_remaining_capacity": total("battery", "bat_capacity"),
+            "average_soc": average_soc,
+            "total_available_capacity": (
+                (100 - average_soc) * total_capacity / 100
+                if average_soc is not None and total_capacity is not None else None
+            ),
+            "combined_state": state,
+            "total_pv_energy": self._sum_energy_counter("total_pv_energy"),
+            "total_grid_import": self._sum_energy_counter("total_grid_input_energy"),
+            "total_grid_export": self._sum_energy_counter("total_grid_output_energy"),
+            "total_load_energy": self._sum_energy_counter("total_load_energy"),
+            "total_solar_power": total("es", "pv_power"),
+            "total_grid_power": total("es", "ongrid_power"),
+            "total_offgrid_power": total("es", "offgrid_power"),
+        }
 
     def _combined_data(self) -> dict[str, Any]:
         """Build a snapshot without initiating any device I/O."""

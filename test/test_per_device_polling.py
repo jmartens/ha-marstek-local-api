@@ -1,6 +1,7 @@
 """Focused coordinator tests using the standalone tool's Home Assistant stubs."""
 
 import asyncio
+import time
 import unittest
 from unittest.mock import patch
 
@@ -95,6 +96,7 @@ class PerDevicePollingTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
             if child.api.host == "offline":
                 return {}
+            child.category_last_updated["es"] = time.time()
             return {"es": {"bat_power": self.calls[child.api.host]}}
 
         self.patches = [
@@ -153,12 +155,12 @@ class PerDevicePollingTests(unittest.IsolatedAsyncioTestCase):
         ])
         await parent.async_setup()
         await parent.async_refresh()
-        self.assertEqual(parent.get_device_macs(), ["a", "b"])
-        self.assertEqual(parent.data["aggregates"]["total_battery_power"], 1)
+        self.assertEqual(parent.get_device_macs(), ["a", "b", "c"])
+        self.assertIsNone(parent.data["aggregates"]["total_battery_power"])
         self.assertEqual(parent.get_device_data("missing"), {})
         await self.hass.advance(60, list(parent.device_coordinators.values()))
         self.assertEqual(self.calls["offline"], 2)
-        self.assertEqual(parent.data["aggregates"]["total_battery_power"], 2)
+        self.assertIsNone(parent.data["aggregates"]["total_battery_power"])
         await parent.async_close()
 
     async def test_close_cancels_active_refresh_before_disconnect(self):

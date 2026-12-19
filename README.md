@@ -67,11 +67,10 @@ through this integration; restore a matching backup if they are removed.
   - Every physical battery still appears as its own device with per-pack entities.
   - Each battery polls independently using the configured base interval; the system values update when a battery reports. Polling tiers remain relative to each battery's base interval.
 
-Aggregate energy counters are unavailable until every configured battery has a
-fresh value for that counter. If a battery cannot be initialized at startup,
-aggregate sensors are not created for a partial system; reload the integration
-after resolving the problem. Other aggregate measurements may still reflect
-only the batteries that have reported.
+Aggregate sensors keep the configured system identity even when a battery is
+offline at startup. Each aggregate measurement is unavailable until every
+configured battery has a fresh value for its inputs; failed connections are
+retried during polling without requiring a reload.
 
 Existing entries migrate without contacting the batteries. Battery configuration
 is stored in subentries, but physical devices and entities remain associated
@@ -86,8 +85,8 @@ The legacy system identifier is frozen at migration. If multiple historical
 system identities exist, migration stops rather than guessing. If an old system
 identity does not match all configured batteries, or native deletion changes
 membership, aggregate energy counters are unavailable to avoid writing
-incompatible totals into existing history. Other aggregate measurements may
-reflect the remaining batteries. Contact the integration maintainers if
+incompatible totals into existing history. Other aggregate measurements reflect
+the current membership when all of its batteries have fresh data. Contact the integration maintainers if
 migration reports ambiguous identities; do not delete registry records to
 force migration.
 
