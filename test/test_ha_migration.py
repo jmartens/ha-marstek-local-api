@@ -1,12 +1,14 @@
 """Versioned migration against Home Assistant's actual config and registries."""
 
 import asyncio
+import time
 from types import MappingProxyType
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import attr
 
+from homeassistant import loader
 from homeassistant.config_entries import (
     ConfigEntries, ConfigEntry, ConfigEntryState, ConfigSubentry, current_entry,
 )
@@ -674,4 +676,132 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         self.hass.data[DOMAIN] = {entry.entry_id: {DATA_COORDINATOR: child}}
         with self.assertRaisesRegex(HomeAssistantError, "aggregate system"):
             services_module._resolve_device_context(self.hass, system.id)
+
+    async def test_full_ha_platform_recovers_existing_aggregate_entity(self):
+        first = {**device("A", "online"), "scan_interval": 0.5}
+        second = {**device("B", "offline"), "scan_interval": 0.1}
+        entry = self.make_entry({"devices": [first, second]})
+        _, aggregate = self.register(entry, "system_A_B", "A_B_system_total_power")
+        _, energy = self.register(
+            entry, "system_A_B", "A_B_system_total_grid_import"
+        )
+        loader.async_setup(self.hass)
+        offline = True
+        recovered = asyncio.Event()
+
+        class FakeAPI:
+            def __init__(self, hass, host, port, remote_port):
+                self.host = host
+                self.connected = False
+
+            async def connect(self):
+                if self.host == "offline" and offline:
+                    raise OSError("offline")
+                self.connected = True
+
+            async def disconnect(self):
+                self.connected = False
+
+        async def poll(child):
+            if not child.api.connected:
+                try:
+                    await child.api.connect()
+                except OSError:
+                    return {}
+            child.category_last_updated["es"] = time.time()
+            if child.api.host == "offline":
+                recovered.set()
+            return {"es": {"bat_power": 10, "total_grid_input_energy": 100}}
+
+        with (
+            patch.object(coordinator_module, "MarstekUDPClient", FakeAPI),
+            patch.object(coordinator_module.random, "uniform", return_value=0),
+            patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
+        ):
+            self.assertTrue(await self.hass.config_entries.async_setup(entry.entry_id))
+            await self.hass.async_block_till_done()
+            state = self.hass.states.get(aggregate.entity_id)
+            self.assertIsNotNone(state)
+            self.assertEqual(state.state, "unavailable")
+            offline = False
+            await asyncio.wait_for(recovered.wait(), 2)
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(aggregate.entity_id).state, "20")
+            self.assertEqual(self.hass.states.get(energy.entity_id).state, "0.2")
+            self.assertEqual(
+                self.entities.async_get(aggregate.entity_id).unique_id,
+                "A_B_system_total_power",
+            )
+            form = await self.start_add(entry)
+            with patch(
+                "custom_components.marstek_local_api.config_flow.validate_input",
+                new=AsyncMock(return_value={
+                    "ble_mac": "AA:BB:CC:DD:EE:03", "wifi_mac": None,
+                    "device": "VenusC", "firmware": 1,
+                }),
+            ):
+                result = await self.hass.config_entries.subentries.async_configure(
+                    form["flow_id"], {"host": "three", "port": 30000, "scan_interval": 60}
+                )
+            self.assertEqual(result["type"], "create_entry")
+            await self.hass.async_block_till_done()
+            parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+            self.assertEqual(parent.system_id, "A_B")
+            self.assertFalse(parent.aggregate_history_safe)
+            self.assertEqual(self.hass.states.get(energy.entity_id).state, "unavailable")
+            self.assertEqual(self.entities.async_get(energy.entity_id).unique_id, "A_B_system_total_grid_import")
+            self.assertTrue(await self.hass.config_entries.async_unload(entry.entry_id))
+
+    async def test_full_ha_single_to_multi_preserves_entity_and_device_ids(self):
+        from custom_components import marstek_local_api as integration
+
+        mac = "AA:BB:CC:DD:EE:01"
+        entry = self.make_entry(device(mac, "one"))
+        registered_device, registered_entity = self.register(
+            entry, mac, mac + "_battery_soc"
+        )
+        loader.async_setup(self.hass)
+
+        class FakeAPI:
+            def __init__(self, hass, host, port, remote_port):
+                self.host = host
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        async def poll(child):
+            child.category_last_updated["battery"] = time.time()
+            return {"battery": {"soc": 55}}
+
+        with (
+            patch.object(integration, "MarstekUDPClient", FakeAPI),
+            patch.object(coordinator_module, "MarstekUDPClient", FakeAPI),
+            patch.object(coordinator_module.random, "uniform", return_value=0),
+            patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
+        ):
+            self.assertTrue(await self.hass.config_entries.async_setup(entry.entry_id))
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(registered_entity.entity_id).state, "55")
+            form = await self.start_add(entry)
+            with patch(
+                "custom_components.marstek_local_api.config_flow.validate_input",
+                new=AsyncMock(return_value={
+                    "ble_mac": "AA:BB:CC:DD:EE:02", "wifi_mac": None,
+                    "device": "VenusC", "firmware": 1,
+                }),
+            ):
+                result = await self.hass.config_entries.subentries.async_configure(
+                    form["flow_id"], {"host": "two", "port": 30000, "scan_interval": 60}
+                )
+            self.assertEqual(result["type"], "create_entry")
+            await self.hass.async_block_till_done()
+            current_entity = self.entities.async_get(registered_entity.entity_id)
+            self.assertEqual(current_entity.device_id, registered_device.id)
+            self.assertIsNone(current_entity.config_subentry_id)
+            self.assertEqual(self.hass.states.get(registered_entity.entity_id).state, "55")
+            self.assertEqual(self.devices.async_get(registered_device.id).config_entry_id, entry.entry_id)
+            self.assertTrue(await self.hass.config_entries.async_unload(entry.entry_id))
 

@@ -60,7 +60,10 @@ mocked communications: offline single/multi migration, interrupted migration,
 ambiguous or conflicting identities, preserved IDs and options, validated add
 and reconfiguration flows, runtime setup, and registry-safe native deletion
 followed by reload. It also checks service routing through real registry splits
-of legacy composite-device IDs and rejects ambiguous active splits.
+of legacy composite-device IDs and rejects ambiguous active splits. Full Core
+platform setup and reload tests verify that entity/device IDs survive a
+single-to-multi transition, and that an offline member can recover without
+recreating the aggregate entity.
 
 ```bash
 python -m unittest -v test.test_ha_migration
