@@ -75,6 +75,19 @@ async def async_migrate(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.data.get(MIGRATION_KEY):
         return entry.version == VERSION
 
+    if any(
+        device.config_subentry_id is not None
+        for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    ) or any(
+        entity.config_subentry_id is not None
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    ):
+        _LOGGER.error(
+            "Cannot migrate %s: registry records already belong to a subentry",
+            entry.entry_id,
+        )
+        return False
+
     devices = _legacy_devices(entry)
     if not devices:
         _LOGGER.error("Cannot migrate %s: no batteries configured", entry.entry_id)

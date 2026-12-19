@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
 
 from custom_components.marstek_local_api.const import DOMAIN
+from custom_components.marstek_local_api import async_migrate_entry
 
 
 class SubentryRegistryTests(unittest.IsolatedAsyncioTestCase):
@@ -122,6 +123,23 @@ class SubentryRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.devices.async_get(device.id), device)
         self.assertEqual(self.entities.async_get(entity.entity_id), entity)
         self.assertIsNone(self.entities.async_get(entity.entity_id).config_subentry_id)
+
+    async def test_migration_rejects_existing_subentry_owned_records(self):
+        data = {"ble_mac": "A", "host": "one", "port": 30000}
+        self.hass.config_entries.async_update_entry(self.entry, data=data)
+        subentry = ConfigSubentry(
+            data=MappingProxyType(data), subentry_type="battery",
+            title="A", unique_id="A",
+        )
+        self.hass.config_entries.async_add_subentry(self.entry, subentry)
+        device = self.devices.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            config_subentry_id=subentry.subentry_id,
+            identifiers={(DOMAIN, "A")},
+        )
+        self.assertFalse(await async_migrate_entry(self.hass, self.entry))
+        self.assertEqual(self.entry.version, 1)
+        self.assertEqual(self.devices.async_get(device.id), device)
 
 
 if __name__ == "__main__":
