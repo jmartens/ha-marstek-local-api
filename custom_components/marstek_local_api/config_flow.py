@@ -19,7 +19,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .api import MarstekAPIError, MarstekUDPClient
 from .const import CONF_PORT, DATA_COORDINATOR, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
-from .migration import MIGRATION_KEY, VERSION as CONFIG_VERSION, battery_data
+from .migration import MIGRATION_KEY, VERSION as CONFIG_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,7 +40,13 @@ def _device_macs(device: dict[str, Any]) -> set[str]:
     }
 
 
-def _device_conflicts(hass: HomeAssistant, candidate: dict[str, Any]) -> bool:
+def _device_conflicts(
+    hass: HomeAssistant,
+    candidate: dict[str, Any],
+    *,
+    exclude_entry_id: str | None = None,
+    exclude_subentry_id: str | None = None,
+) -> bool:
     """Check all configured systems, not just a combined config-entry ID."""
     macs = _device_macs(candidate)
     endpoint = (
@@ -49,7 +55,14 @@ def _device_conflicts(hass: HomeAssistant, candidate: dict[str, Any]) -> bool:
     )
     for entry in hass.config_entries.async_entries(DOMAIN):
         if entry.data.get(MIGRATION_KEY):
-            devices = battery_data(entry)
+            devices = [
+                subentry.data
+                for subentry in entry.subentries.values()
+                if not (
+                    entry.entry_id == exclude_entry_id
+                    and subentry.subentry_id == exclude_subentry_id
+                )
+            ]
         else:
             devices = list(entry.data.get("devices", []))
             if CONF_HOST in entry.data:
@@ -440,10 +453,79 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class BatterySubentryFlow(config_entries.ConfigSubentryFlow):
-    """Prevent membership changes until aggregate history can be migrated."""
+    """Reconfigure a battery without changing system membership."""
+
+    def __init__(self) -> None:
+        self._original_data: dict[str, Any] | None = None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         return self.async_abort(reason="membership_locked")
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ):
+        """Validate endpoint and identity before updating the battery."""
+        entry = self._get_entry()
+        subentry = entry.subentries.get(self._reconfigure_subentry_id)
+        if subentry is None:
+            return self.async_abort(reason="configuration_changed")
+        if self._original_data is None:
+            self._original_data = deepcopy(dict(subentry.data))
+        original = self._original_data
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if dict(subentry.data) != original:
+                return self.async_abort(reason="configuration_changed")
+            try:
+                info = await validate_input(self.hass, user_input)
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Failed to validate reconfigured battery")
+                errors["base"] = "cannot_connect"
+            else:
+                current = entry.subentries.get(subentry.subentry_id)
+                if current is None or dict(current.data) != original:
+                    return self.async_abort(reason="configuration_changed")
+                identity_key = "ble_mac" if original.get("ble_mac") else "wifi_mac"
+                if not (
+                    _device_macs({identity_key: original.get(identity_key)})
+                    & _device_macs({identity_key: info.get(identity_key)})
+                ):
+                    errors["base"] = "identity_mismatch"
+                elif _device_conflicts(
+                    self.hass,
+                    {**original, **user_input},
+                    exclude_entry_id=entry.entry_id,
+                    exclude_subentry_id=subentry.subentry_id,
+                ):
+                    errors["base"] = "device_already_configured"
+                else:
+                    return self.async_update_and_abort(
+                        entry,
+                        current,
+                        data={**original, **user_input},
+                    )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST, default=original[CONF_HOST]):
+                        vol.All(cv.string, str.strip, vol.Length(min=1)),
+                    vol.Required(CONF_PORT, default=original.get(CONF_PORT, DEFAULT_PORT)):
+                        vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                    vol.Required(
+                        "scan_interval",
+                        default=original.get(
+                            "scan_interval",
+                            entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=15, max=900)),
+                }
+            ),
+            errors=errors,
+        )
 
 
 class OptionsFlow(config_entries.OptionsFlow):

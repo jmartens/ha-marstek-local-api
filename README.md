@@ -45,9 +45,13 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
 - Adjust the default polling interval (15–900 seconds). Other existing options
   are preserved.
 
-Battery addition and reconfiguration within an existing system are temporarily
-unavailable. The native subentry delete action remains available in Home Assistant;
-see the safety notes below before using it.
+Use **Configure battery** on a battery subentry to change its address, port, or
+individual polling interval (15–900 seconds). The battery must be reachable;
+its identity is checked before any changes are saved.
+
+Adding batteries to an existing system is temporarily unavailable. The native
+subentry delete action remains available in Home Assistant; see the safety notes
+below before using it.
 
 
 <img width="442" height="442" alt="afbeelding" src="https://github.com/user-attachments/assets/45001642-412e-4c85-aace-b495639959ff" />

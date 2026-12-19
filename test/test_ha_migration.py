@@ -11,10 +11,15 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er, frame
 
+import voluptuous as vol
+
 from custom_components.marstek_local_api import async_migrate_entry
 from custom_components.marstek_local_api import coordinator as coordinator_module
 from custom_components.marstek_local_api import sensor as sensor_module
-from custom_components.marstek_local_api.config_flow import OptionsFlow
+from custom_components.marstek_local_api import services as services_module
+from custom_components.marstek_local_api.config_flow import (
+    BatterySubentryFlow, CannotConnect, OptionsFlow,
+)
 from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 from custom_components.marstek_local_api.migration import MIGRATION_KEY, battery_data
 
@@ -70,6 +75,13 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
             config_entry=entry, device_id=device_entry.id,
         )
         return device_entry, entity
+
+    def reconfigure_flow(self, entry, subentry):
+        flow = BatterySubentryFlow()
+        flow.hass = self.hass
+        flow.handler = (entry.entry_id, "battery")
+        flow.context = {"source": "reconfigure", "subentry_id": subentry.subentry_id}
+        return flow
 
     async def test_single_offline_migration_is_idempotent_and_preserves_registry(self):
         original = device("AA:BB:CC:DD:EE:01", "offline")
@@ -167,12 +179,17 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         class FakeAPI:
             def __init__(self, hass, host, port, remote_port):
                 self.host = host
+                self.commands = []
 
             async def connect(self):
                 pass
 
             async def disconnect(self):
                 pass
+
+            async def set_es_mode(self, command):
+                self.commands.append(command)
+                return True
 
         async def poll(child):
             return {"es": {"bat_power": 1, "total_grid_input_energy": 10}}
@@ -182,8 +199,7 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(coordinator_module, "MarstekUDPClient", FakeAPI),
                 patch.object(coordinator_module.random, "uniform", return_value=0),
                 patch.object(coordinator_module.MarstekDataUpdateCoordinator, "_async_poll_device", poll),
-                patch.object(integration, "async_setup_services", new=AsyncMock()),
-                patch.object(integration, "async_unload_services", new=AsyncMock()),
+                patch.object(services_module, "_refresh_after_write", new=AsyncMock()),
                 patch.object(integration, "async_reload_entry", new=AsyncMock()) as reload_entry,
                 patch.object(self.hass.config_entries, "async_forward_entry_setups", new=AsyncMock()),
                 patch.object(self.hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)),
@@ -196,7 +212,36 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                 await sensor_module.async_setup_entry(self.hass, entry, entities.extend)
                 self.assertIn(aggregate.unique_id, {item.unique_id for item in entities})
                 self.assertIn(sensor.unique_id, {item.unique_id for item in entities})
+                await self.hass.services.async_call(
+                    DOMAIN,
+                    "set_passive_mode",
+                    {"device_id": physical.id, "power": 100, "duration": 60},
+                    blocking=True,
+                )
+                self.assertEqual(
+                    parent.device_coordinators["B"].api.commands[0]["passive_cfg"],
+                    {"power": 100, "cd_time": 60},
+                )
                 target = next(s for s in entry.subentries.values() if s.unique_id == "B")
+                flow = self.reconfigure_flow(entry, target)
+                with patch(
+                    "custom_components.marstek_local_api.config_flow.validate_input",
+                    new=AsyncMock(return_value={"ble_mac": "B"}),
+                ):
+                    result = await flow.async_step_reconfigure(
+                        {"host": "moved", "port": 30001, "scan_interval": 45}
+                    )
+                self.assertEqual(result["reason"], "reconfigure_successful")
+                await self.hass.async_block_till_done()
+                reload_entry.assert_awaited()
+                self.assertTrue(await integration.async_unload_entry(self.hass, entry))
+                self.assertTrue(await integration.async_setup_entry(self.hass, entry))
+                parent = self.hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+                self.assertEqual(parent.device_coordinators["B"].api.host, "moved")
+                self.assertEqual(
+                    parent.device_coordinators["B"].update_interval.total_seconds(), 45
+                )
+                reload_entry.reset_mock()
                 self.hass.config_entries.async_remove_subentry(entry, target.subentry_id)
                 await self.hass.async_block_till_done()
                 reload_entry.assert_awaited()
@@ -273,4 +318,80 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await integration.async_unload_entry(self.hass, entry))
         finally:
             current_entry.reset(token)
+
+    async def test_reconfigure_validates_identity_endpoint_and_interval(self):
+        entry = self.make_entry(device("AA:BB:CC:DD:EE:FF", "old"))
+        await async_migrate_entry(self.hass, entry)
+        subentry = next(iter(entry.subentries.values()))
+        flow = self.reconfigure_flow(entry, subentry)
+        form = await flow.async_step_reconfigure()
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({"host": "new", "port": 30001, "scan_interval": 14})
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({"host": "new", "port": 30001, "scan_interval": 901})
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({"host": " ", "port": 30001, "scan_interval": 60})
+        with self.assertRaises(vol.Invalid):
+            form["data_schema"]({"host": "new", "port": 65536, "scan_interval": 60})
+        values = {"host": "new", "port": 30001, "scan_interval": 45}
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": "aa-bb-cc-dd-ee-ff"}),
+        ) as validate:
+            result = await flow.async_step_reconfigure(values)
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        validate.assert_awaited_once_with(self.hass, values)
+        self.assertEqual(subentry.data["host"], "new")
+        self.assertEqual(subentry.data["port"], 30001)
+        self.assertEqual(subentry.data["scan_interval"], 45)
+        self.assertEqual(subentry.data["ble_mac"], "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(entry.options["other"], "keep")
+
+    async def test_reconfigure_rejects_mismatch_and_duplicate_without_changes(self):
+        entry = self.make_entry({"devices": [device("A", "one"), device("B", "two")]})
+        await async_migrate_entry(self.hass, entry)
+        subentry = next(s for s in entry.subentries.values() if s.unique_id == "A")
+        original = dict(subentry.data)
+        flow = self.reconfigure_flow(entry, subentry)
+        values = {"host": "two", "port": 30000, "scan_interval": 60}
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": "B"}),
+        ):
+            result = await flow.async_step_reconfigure(values)
+        self.assertEqual(result["errors"]["base"], "identity_mismatch")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(return_value={"ble_mac": "A"}),
+        ):
+            result = await flow.async_step_reconfigure(values)
+        self.assertEqual(result["errors"]["base"], "device_already_configured")
+        with patch(
+            "custom_components.marstek_local_api.config_flow.validate_input",
+            new=AsyncMock(side_effect=CannotConnect),
+        ):
+            result = await flow.async_step_reconfigure(values)
+        self.assertEqual(result["errors"]["base"], "cannot_connect")
+        self.assertEqual(dict(subentry.data), original)
+
+    async def test_reconfigure_concurrent_change_does_not_overwrite(self):
+        entry = self.make_entry(device("A", "old"))
+        await async_migrate_entry(self.hass, entry)
+        subentry = next(iter(entry.subentries.values()))
+        flow = self.reconfigure_flow(entry, subentry)
+        await flow.async_step_reconfigure()
+
+        async def validate(*args):
+            self.hass.config_entries.async_update_subentry(
+                entry, subentry, data={**subentry.data, "scan_interval": 120}
+            )
+            return {"ble_mac": "A"}
+
+        with patch("custom_components.marstek_local_api.config_flow.validate_input", validate):
+            result = await flow.async_step_reconfigure(
+                {"host": "new", "port": 30000, "scan_interval": 60}
+            )
+        self.assertEqual(result["reason"], "configuration_changed")
+        self.assertEqual(subentry.data["host"], "old")
+        self.assertEqual(subentry.data["scan_interval"], 120)
 

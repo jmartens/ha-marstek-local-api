@@ -41,10 +41,28 @@
     "battery": {
       "entry_type": "Battery",
       "initiate_flow": {
-        "user": "Add battery"
+        "user": "Add battery",
+        "reconfigure": "Configure battery"
       },
       "abort": {
-        "membership_locked": "Adding batteries is unavailable until aggregate energy history can be migrated safely."
+        "membership_locked": "Adding batteries is unavailable until aggregate energy history can be migrated safely.",
+        "configuration_changed": "The battery configuration changed while this form was open. Start again."
+      },
+      "error": {
+        "cannot_connect": "Could not connect to the battery",
+        "identity_mismatch": "The device at this address is not the configured battery",
+        "device_already_configured": "This endpoint or battery is already configured"
+      },
+      "step": {
+        "reconfigure": {
+          "title": "Configure battery",
+          "description": "The battery identity is checked before changes are saved.",
+          "data": {
+            "host": "IP address",
+            "port": "Port",
+            "scan_interval": "Update interval (seconds)"
+          }
+        }
       }
     }
   },
