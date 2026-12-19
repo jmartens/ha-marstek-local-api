@@ -359,21 +359,12 @@ class MarstekMultiDeviceModeButton(CoordinatorEntity, ButtonEntity):
         raise HomeAssistantError(message)
 
     async def _refresh_mode_data(self) -> None:
-        """Force a refresh on the device and aggregate coordinators."""
+        """Force a device refresh after changing the mode."""
         try:
             await self.device_coordinator.async_refresh()
         except Exception as err:
             _LOGGER.warning(
                 "Failed to refresh device %s data after mode change: %s",
-                self.device_mac,
-                err,
-            )
-
-        try:
-            await self.coordinator.async_refresh()
-        except Exception as err:
-            _LOGGER.warning(
-                "Failed to refresh aggregate data after mode change for %s: %s",
                 self.device_mac,
                 err,
             )
@@ -409,15 +400,7 @@ class MarstekMultiDeviceModeButton(CoordinatorEntity, ButtonEntity):
     def _update_cached_mode(self, config: dict) -> None:
         """Update device and aggregate caches so sensors reflect the new mode immediately."""
         state = _mode_state_from_config(self._mode, config)
-        updated_device = self._update_device_cache(state)
-
-        current_system = self.coordinator.data or {}
-        devices = dict((current_system.get("devices") or {}))
-        devices[self.device_mac] = updated_device
-
-        updated_system = dict(current_system)
-        updated_system["devices"] = devices
-        self.coordinator.async_set_updated_data(updated_system)
+        self._update_device_cache(state)
 
 
 class MarstekMultiDeviceAutoModeButton(MarstekMultiDeviceModeButton):

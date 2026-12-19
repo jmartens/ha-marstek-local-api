@@ -44,12 +44,15 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         self.device_coordinators: dict[str, MarstekDataUpdateCoordinator] = {}
         self.update_count = 1
         self._config_entry = config_entry
+        self._scan_interval = scan_interval
+        self._device_unsubscribers = []
 
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name="Marstek System",
-            update_interval=timedelta(seconds=scan_interval),
+            update_interval=None,
         )
         # Allow enough time for a full round of command retries during each refresh.
         self._timeout = COMMAND_TIMEOUT * COMMAND_MAX_ATTEMPTS + 5
@@ -58,6 +61,9 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         """Set up individual device coordinators."""
         for device_data in self.devices:
             mac = device_data.get("ble_mac") or device_data.get("wifi_mac")
+            if not mac or mac in self.device_coordinators:
+                _LOGGER.warning("Skipping device with missing or duplicate MAC: %s", mac)
+                continue
 
             # Create API client for this device
             api = MarstekUDPClient(
@@ -80,12 +86,45 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
                 device_name=device_data.get("device", "Marstek Device"),
                 firmware_version=device_data.get("firmware", 0),
                 device_model=device_data.get("device", ""),
-                scan_interval=self.update_interval.total_seconds(),
+                scan_interval=device_data.get("scan_interval", self._scan_interval),
                 config_entry=self._config_entry,
                 device_mac=mac,
             )
 
             self.device_coordinators[mac] = coordinator
+
+        # Prime each cache before starting any periodic timers.
+        async def first_refresh(coordinator: MarstekDataUpdateCoordinator) -> None:
+            await asyncio.sleep(coordinator.poll_jitter)
+            await coordinator.async_refresh()
+
+        results = await asyncio.gather(
+            *(first_refresh(coordinator) for coordinator in self.device_coordinators.values()),
+            return_exceptions=True,
+        )
+        for mac, result in zip(self.device_coordinators, results):
+            if isinstance(result, Exception):
+                _LOGGER.warning("Initial update failed for device %s: %s", mac, result)
+        for coordinator in self.device_coordinators.values():
+            self._device_unsubscribers.append(
+                coordinator.async_add_listener(self._handle_device_update)
+            )
+
+    def _handle_device_update(self) -> None:
+        """Publish a new system snapshot whenever a child changes."""
+        self.async_set_updated_data(self._combined_data())
+
+    async def async_close(self) -> None:
+        """Stop child polling and release the device connections."""
+        for unsubscribe in self._device_unsubscribers:
+            unsubscribe()
+        self._device_unsubscribers.clear()
+        await asyncio.gather(
+            *(coordinator.async_stop_polling() for coordinator in self.device_coordinators.values())
+        )
+        await asyncio.gather(
+            *(coordinator.api.disconnect() for coordinator in self.device_coordinators.values())
+        )
 
     def get_device_macs(self) -> list[str]:
         """Get list of device MACs."""
@@ -214,30 +253,9 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
 
         return aggregates
 
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Update data from all devices."""
-        # Update all device coordinators in parallel
-        # We call _async_update_data() and manually set the data attribute
-        # since we're managing the coordinators directly
-        async def update_device(mac: str, coordinator: MarstekDataUpdateCoordinator):
-            try:
-                await asyncio.sleep(coordinator.poll_jitter)
-                data = await coordinator._async_update_data()
-                coordinator.data = data  # Manually set data since we're calling _async_update_data directly
-                return data
-            except Exception as err:
-                _LOGGER.error("Error updating device %s: %s", mac, err)
-                return coordinator.data  # Return old data on error
-
-        update_tasks = [
-            update_device(mac, coordinator)
-            for mac, coordinator in self.device_coordinators.items()
-        ]
-
-        await asyncio.gather(*update_tasks, return_exceptions=True)
-
-        # Build combined data structure
-        data = {
+    def _combined_data(self) -> dict[str, Any]:
+        """Build a snapshot without initiating any device I/O."""
+        return {
             "devices": {
                 mac: coordinator.data
                 for mac, coordinator in self.device_coordinators.items()
@@ -245,7 +263,9 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             "aggregates": self._calculate_aggregates(),
         }
 
-        return data
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Refresh the aggregate snapshot without polling devices."""
+        return self._combined_data()
 
 
 class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
@@ -273,6 +293,8 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
         self._last_update_start: float | None = None
         self._config_entry = config_entry
         self._device_mac = device_mac  # Used for multi-device mode to identify which device to update
+        self._polling_stopped = False
+        self._active_polls: set[asyncio.Task] = set()
 
         # Staleness tracking - track last successful update per category
         self.category_last_updated: dict[str, float] = {}
@@ -288,6 +310,7 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=f"Marstek {device_name}",
             update_interval=timedelta(seconds=scan_interval),
         )
@@ -424,6 +447,28 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
         return diag
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """Track active polls so they can be stopped before disconnecting."""
+        if self._polling_stopped:
+            return self.data or {}
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_polls.add(task)
+        try:
+            return await self._async_poll_device()
+        finally:
+            if task is not None:
+                self._active_polls.discard(task)
+
+    async def async_stop_polling(self) -> None:
+        """Cancel ongoing device polls before closing the API."""
+        self._polling_stopped = True
+        tasks = tuple(self._active_polls)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _async_poll_device(self) -> dict[str, Any]:
         """Fetch data from API with tiered polling strategy."""
         try:
             update_started = time.time()

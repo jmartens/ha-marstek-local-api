@@ -163,17 +163,11 @@ async def _refresh_after_write(
     device_coordinator: MarstekDataUpdateCoordinator,
     aggregate_coordinator: MarstekMultiDeviceCoordinator | None,
 ) -> None:
-    """Refresh device/aggregate coordinators after a state-changing operation."""
+    """Refresh the device after a state-changing operation."""
     try:
         await device_coordinator.async_request_refresh()
     except Exception as err:  # noqa: BLE001
         _LOGGER.warning("Failed to refresh device coordinator after write: %s", err)
-
-    if aggregate_coordinator:
-        try:
-            await aggregate_coordinator.async_request_refresh()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Failed to refresh aggregate coordinator after write: %s", err)
 
 
 def _apply_local_mode_state(
@@ -193,13 +187,6 @@ def _apply_local_mode_state(
     current_mode.update(mode_state)
     device_data["mode"] = current_mode
     device_coordinator.async_set_updated_data(device_data)
-
-    if aggregate_coordinator and device_identifier:
-        aggregate_data = dict(aggregate_coordinator.data or {})
-        devices = dict(aggregate_data.get("devices") or {})
-        devices[device_identifier] = device_data
-        aggregate_data["devices"] = devices
-        aggregate_coordinator.async_set_updated_data(aggregate_data)
 
 
 async def async_setup_services(hass: HomeAssistant) -> None:
@@ -573,7 +560,6 @@ async def _async_refresh_entry(entry_id: str, payload: dict) -> None:
 
     if isinstance(coordinator, MarstekMultiDeviceCoordinator):
         _LOGGER.debug("Requesting multi-device sync for entry %s", entry_id)
-        await coordinator.async_request_refresh()
         for mac, device_coordinator in coordinator.device_coordinators.items():
             if isinstance(device_coordinator, MarstekDataUpdateCoordinator):
                 await device_coordinator.async_request_refresh()
