@@ -60,6 +60,23 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
   - Every physical battery still appears as its own device with per-pack entities.
   - Each battery polls independently using the configured base interval; the system values update when a battery reports. Polling tiers remain relative to each battery's base interval.
 
+Aggregate energy counters are unavailable until every configured battery has a
+fresh value for that counter. If a battery cannot be initialized at startup,
+aggregate sensors are not created for a partial system; reload the integration
+after resolving the problem. Other aggregate measurements may still reflect
+only the batteries that have reported.
+
+The current system identifier is derived from battery membership. Adding or
+removing batteries can therefore create different aggregate entities; do not
+treat their histories as one continuous system counter.
+
+Before upgrading or changing system membership, make a complete Home Assistant
+backup including configuration, registries, integration files, and recorder
+history; back up any external recorder database separately. To roll back, restore
+the matching backup and integration version, rather than assuming a code-only
+downgrade will reverse configuration or registry changes. Removing the entire
+integration entry is not a safe way to preserve its registry records.
+
 <img width="1037" height="488" alt="afbeelding" src="https://github.com/user-attachments/assets/40bcb48a-02e6-4c85-85a4-73751265c6f8" />
 
 ---
