@@ -35,6 +35,24 @@ with a Python environment containing Home Assistant Core:
 python -m unittest -v test.test_ha_per_device_polling
 ```
 
+### Home Assistant subentry registry safety
+
+`test_ha_subentry_registry.py` exercises the real Core registries without
+hardware or persistent storage. It checks that explicitly moving a device and
+re-registering an entity preserve their IDs, and that removing the subentry
+deletes both registry records:
+
+```bash
+python -m unittest -v test.test_ha_subentry_registry
+```
+
+In Core 2026.11.3, the native subentry-delete websocket command calls
+`async_remove_subentry` directly, without an integration deletion hook.
+Core then clears the associated device and entity records. A battery migration
+must not be enabled until its native deletion experience and registry safety
+are resolved; do not assume that omitting an integration removal button disables
+the native command.
+
 ### Standalone stub tests
 
 `test_per_device_polling.py` uses the standalone tool's Home Assistant stubs;
