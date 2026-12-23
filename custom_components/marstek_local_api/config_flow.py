@@ -345,17 +345,37 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Get the options flow for this handler."""
-        return OptionsFlow(config_entry)
+        return OptionsFlow()
 
 
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Marstek Local API."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
+    def __init__(self) -> None:
         """Initialise the options flow."""
-        self.config_entry = config_entry
-        self._devices: list[dict[str, Any]] = list(config_entry.data.get("devices", []))
         self._discovered_devices: list[dict[str, Any]] = []
+        self._edit_device_index: int | None = None
+
+    @property
+    def _devices(self) -> list[dict[str, Any]]:
+        """Read the current device list after Home Assistant initializes the flow."""
+        return list(self.config_entry.data.get("devices", []))
+
+    def _async_save_devices(self, devices: list[dict[str, Any]]) -> FlowResult:
+        """Save the device list without replacing existing integration options."""
+        entry = self.config_entry
+        self.hass.config_entries.async_update_entry(
+            entry, data={**entry.data, "devices": devices}
+        )
+        return self.async_create_entry(title="", data=dict(entry.options))
+
+    @staticmethod
+    def _format_device_label(idx: int, device: dict[str, Any]) -> str:
+        """Format a device label including MAC suffix, host, and port."""
+        name = device.get("device", f"Device {idx + 1}")
+        mac = device.get("ble_mac") or device.get("wifi_mac") or ""
+        mac_suffix = f" [{mac[-4:]}]" if len(mac) >= 4 else ""
+        return f"{name}{mac_suffix} ({device.get('host')}:{device.get('port')})"
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -368,16 +388,23 @@ class OptionsFlow(config_entries.OptionsFlow):
         if self._devices:
             actions.update(
                 {
+                    "edit_device": "Edit device IP / Port",
                     "rename_device": "Rename a device",
                     "remove_device": "Remove a device",
                     "add_device": "Add a device",
                 }
             )
+        elif CONF_HOST in self.config_entry.data:
+            actions["edit_single_device"] = "Edit device IP / Port"
 
         if user_input is not None:
             action = user_input["action"]
             if action == "scan_interval":
                 return await self.async_step_scan_interval()
+            if action == "edit_device":
+                return await self.async_step_edit_device()
+            if action == "edit_single_device":
+                return await self.async_step_edit_single_device()
             if action == "rename_device":
                 return await self.async_step_rename_device()
             if action == "remove_device":
@@ -399,7 +426,9 @@ class OptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Adjust polling interval."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, **user_input}
+            )
 
         return self.async_show_form(
             step_id="scan_interval",
@@ -415,58 +444,162 @@ class OptionsFlow(config_entries.OptionsFlow):
             ),
         )
 
-    async def async_step_rename_device(
+    async def async_step_edit_device(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Rename an existing device in a multi-device configuration."""
-        if not self._devices:
+        """Select which device in a multi-device configuration to edit."""
+        devices = self._devices
+        if not devices:
             return self.async_abort(reason="unknown")
 
         errors: dict[str, str] = {}
 
         device_options = {
-            idx: f"{device.get('device', f'Device {idx + 1}')} ({device.get('host')}:{device.get('port')})"
-            for idx, device in enumerate(self._devices)
+            str(idx): self._format_device_label(idx, device)
+            for idx, device in enumerate(devices)
         }
 
         if user_input is not None:
-            device_index = user_input["device"]
+            device_index = int(user_input["device"])
+            if device_index < 0 or device_index >= len(devices):
+                errors["base"] = "device_not_found"
+            else:
+                self._edit_device_index = device_index
+                return await self.async_step_edit_device_details()
+
+        return self.async_show_form(
+            step_id="edit_device",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("device", default="0"): vol.In(device_options),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_edit_device_details(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Edit host IP and UDP port for the selected device."""
+        devices = self._devices
+        if (
+            not devices
+            or self._edit_device_index is None
+            or self._edit_device_index >= len(devices)
+        ):
+            return self.async_abort(reason="unknown")
+
+        errors: dict[str, str] = {}
+        device_index = self._edit_device_index
+        target_device = devices[device_index]
+
+        if user_input is not None:
+            new_host: str = user_input[CONF_HOST].strip()
+            new_port: int = int(user_input[CONF_PORT])
+
+            if not new_host:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                devices[device_index] = {
+                    **target_device,
+                    CONF_HOST: new_host,
+                    CONF_PORT: new_port,
+                }
+                self._edit_device_index = None
+                return self._async_save_devices(devices)
+
+        default_host = target_device.get(CONF_HOST, "")
+        default_port = int(target_device.get(CONF_PORT, DEFAULT_PORT))
+
+        return self.async_show_form(
+            step_id="edit_device_details",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST, default=default_host): cv.string,
+                    vol.Required(CONF_PORT, default=default_port): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=65535)
+                    ),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_edit_single_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Edit host IP and UDP port for a single-device configuration."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            new_host: str = user_input[CONF_HOST].strip()
+            new_port: int = int(user_input[CONF_PORT])
+
+            if not new_host:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                entry = self.config_entry
+                self.hass.config_entries.async_update_entry(
+                    entry,
+                    data={**entry.data, CONF_HOST: new_host, CONF_PORT: new_port},
+                )
+                return self.async_create_entry(title="", data=dict(entry.options))
+
+        default_host = self.config_entry.data.get(CONF_HOST, "")
+        default_port = int(self.config_entry.data.get(CONF_PORT, DEFAULT_PORT))
+
+        return self.async_show_form(
+            step_id="edit_single_device",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST, default=default_host): cv.string,
+                    vol.Required(CONF_PORT, default=default_port): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=65535)
+                    ),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_rename_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Rename an existing device in a multi-device configuration."""
+        devices = self._devices
+        if not devices:
+            return self.async_abort(reason="unknown")
+
+        errors: dict[str, str] = {}
+
+        device_options = {
+            str(idx): self._format_device_label(idx, device)
+            for idx, device in enumerate(devices)
+        }
+
+        if user_input is not None:
+            device_index = int(user_input["device"])
             new_name: str = user_input["name"].strip()
 
             if not new_name:
                 errors["name"] = "invalid_name"
-            elif device_index >= len(self._devices):
+            elif device_index < 0 or device_index >= len(devices):
                 errors["base"] = "device_not_found"
             else:
-                current_device = self._devices[device_index]
+                current_device = devices[device_index]
                 if current_device.get("device") == new_name:
-                    return self.async_create_entry(title="", data={})
+                    return self.async_create_entry(
+                        title="", data=dict(self.config_entry.options)
+                    )
 
-                updated_devices = list(self._devices)
-                updated_device = dict(updated_devices[device_index])
-                updated_device["device"] = new_name
-                updated_devices[device_index] = updated_device
+                devices[device_index] = {**current_device, "device": new_name}
+                return self._async_save_devices(devices)
 
-                new_data = {**self.config_entry.data, "devices": updated_devices}
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    data=new_data,
-                )
-                self._devices = updated_devices
-                return self.async_create_entry(title="", data={})
-
-        default_index = 0
-        default_name = (
-            self._devices[default_index].get("device", f"Device {default_index + 1}")
-            if self._devices
-            else ""
-        )
+        default_name = devices[0].get("device", "Device 1")
 
         return self.async_show_form(
             step_id="rename_device",
             data_schema=vol.Schema(
                 {
-                    vol.Required("device", default=default_index): vol.In(device_options),
+                    vol.Required("device", default="0"): vol.In(device_options),
                     vol.Required("name", default=default_name): cv.string,
                 }
             ),
@@ -477,17 +610,18 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Remove a device from a multi-device configuration."""
-        if not self._devices:
+        devices = self._devices
+        if not devices:
             return self.async_abort(reason="unknown")
 
         errors: dict[str, str] = {}
 
-        if len(self._devices) <= 1:
+        if len(devices) <= 1:
             errors["base"] = "cannot_remove_last_device"
 
         device_options = {
-            idx: f"{device.get('device', f'Device {idx + 1}')} ({device.get('host')}:{device.get('port')})"
-            for idx, device in enumerate(self._devices)
+            str(idx): self._format_device_label(idx, device)
+            for idx, device in enumerate(devices)
         }
 
         if user_input is not None:
@@ -502,25 +636,19 @@ class OptionsFlow(config_entries.OptionsFlow):
                     errors=errors,
                 )
 
-            device_index = user_input["device"]
-            if device_index >= len(self._devices):
+            device_index = int(user_input["device"])
+            if device_index < 0 or device_index >= len(devices):
                 errors["base"] = "device_not_found"
             else:
                 updated_devices = [
                     device
-                    for idx, device in enumerate(self._devices)
+                    for idx, device in enumerate(devices)
                     if idx != device_index
                 ]
                 if not updated_devices:
                     errors["base"] = "cannot_remove_last_device"
                 else:
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self._async_save_devices(updated_devices)
 
         return self.async_show_form(
             step_id="remove_device",
@@ -544,9 +672,10 @@ class OptionsFlow(config_entries.OptionsFlow):
         if user_input is None:
             await self._async_discover_devices()
 
+        devices = self._devices
         existing_macs = {
             device.get("ble_mac") or device.get("wifi_mac")
-            for device in self._devices
+            for device in devices
             if device.get("ble_mac") or device.get("wifi_mac")
         }
         discovered_options: dict[str, str] = {}
@@ -578,8 +707,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                 ):
                     errors["base"] = "device_already_configured"
                 else:
-                    updated_devices = list(self._devices)
-                    updated_devices.append(
+                    devices.append(
                         {
                             CONF_HOST: device["ip"],
                             CONF_PORT: DEFAULT_PORT,
@@ -589,13 +717,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                             "firmware": device["firmware"],
                         }
                     )
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self._async_save_devices(devices)
 
         return self.async_show_form(
             step_id="add_device",
@@ -624,16 +746,16 @@ class OptionsFlow(config_entries.OptionsFlow):
                 )
 
                 mac = info.get("ble_mac") or info.get("wifi_mac")
+                devices = self._devices
                 if any(
                     mac
                     and mac
                     == (device.get("ble_mac") or device.get("wifi_mac"))
-                    for device in self._devices
+                    for device in devices
                 ):
                     errors["base"] = "device_already_configured"
                 else:
-                    updated_devices = list(self._devices)
-                    updated_devices.append(
+                    devices.append(
                         {
                             CONF_HOST: user_input[CONF_HOST],
                             CONF_PORT: user_input.get(CONF_PORT, DEFAULT_PORT),
@@ -643,13 +765,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                             "firmware": info.get("firmware"),
                         }
                     )
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
-                    return self.async_create_entry(title="", data={})
+                    return self._async_save_devices(devices)
 
             except CannotConnect:
                 errors["base"] = "cannot_connect"

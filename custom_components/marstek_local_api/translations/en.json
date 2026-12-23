@@ -52,6 +52,29 @@
           "scan_interval": "Update Interval (seconds)"
         }
       },
+      "edit_device": {
+        "title": "Edit Device IP / Port",
+        "description": "Select a device to update its connection details",
+        "data": {
+          "device": "Device"
+        }
+      },
+      "edit_device_details": {
+        "title": "Edit Device IP / Port",
+        "description": "Enter the connection details for the device",
+        "data": {
+          "host": "IP Address",
+          "port": "Port"
+        }
+      },
+      "edit_single_device": {
+        "title": "Edit Device IP / Port",
+        "description": "Enter the connection details for the device",
+        "data": {
+          "host": "IP Address",
+          "port": "Port"
+        }
+      },
       "rename_device": {
         "title": "Rename Device",
         "description": "Update how the device appears in Home Assistant",
@@ -89,6 +112,10 @@
       "device_already_configured": "This device is already configured",
       "device_not_found": "Selected device not found",
       "cannot_connect": "Failed to connect to device",
+      "unknown": "Unexpected error",
+      "invalid_host": "Provide a valid IP address or hostname"
+    },
+    "abort": {
       "unknown": "Unexpected error"
     }
   }
